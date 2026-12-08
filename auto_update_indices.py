@@ -2623,6 +2623,34 @@ def append_history_entry(history, index_name, trade_date, pe, pb):
     return True
 
 
+def _drop_spike_outliers(series, max_pct_change=0.25):
+    """剔除日频序列里的孤立突变点（相对前后邻值均值的偏差都超过阈值）。
+
+    Wind 的 get_index_fundamentals 偶发返回单日坏点（如 2026-11-13 中证2000
+    PB 从 2.30 掉到 1.64、次日又回 2.16）。这种点只有一两天、前后都正常，
+    用「相对前后邻值均值的偏差」即可识别并剔除，避免写进历史序列把比值图
+    顶出假尖峰、也避免「纠正滞后脏点」把本地正确值覆盖成坏点。
+    """
+    if not series:
+        return series
+    dates = sorted(series)
+    vals = [series[d] for d in dates]
+    out = {}
+    n = len(dates)
+    for i, d in enumerate(dates):
+        v = vals[i]
+        if v is None or v <= 0:
+            continue
+        prev_v = next((vals[j] for j in range(i - 1, -1, -1) if vals[j] and vals[j] > 0), None)
+        next_v = next((vals[j] for j in range(i + 1, n) if vals[j] and vals[j] > 0), None)
+        if prev_v is not None and next_v is not None:
+            avg = (prev_v + next_v) / 2
+            if abs(v - avg) / avg > max_pct_change:
+                continue  # 孤立突变点，剔除
+        out[d] = v
+    return out
+
+
 def backfill_free_only_pepb(history, index_name, end_date, lookback_days=24):
     """用 Wind 逐日序列补齐「只写当天」的指数最近缺失交易日，返回是否改动。
 
@@ -2644,6 +2672,11 @@ def backfill_free_only_pepb(history, index_name, end_date, lookback_days=24):
         print(f"⚠️ {index_name}：PE/PB 序列补齐失败（{str(e)[:60]}）")
         return False
     if not pe_map and not pb_map:
+        return False
+    # 剔除 Wind 偶发的孤立突变坏点，防止把本地正确值覆盖成坏值。
+    pb_map = _drop_spike_outliers(pb_map)
+    pe_map = _drop_spike_outliers(pe_map)
+    if not pb_map and not pe_map:
         return False
 
     cur = history.get(key) or {}
@@ -3320,8 +3353,26 @@ def update_html(file_path):
         # 顺序很重要：反过来的话，当天重复运行会拿「当天第一次抓到的旧值」当样本，
         # 分位与估值表展示的收盘口径就对不上。
         if block.get("data_date") and (cur_pe is not None or cur_pb is not None):
-            if append_history_entry(pepb_history, name, block["data_date"],
-                                    cur_pe, cur_pb):
+            _write_ok = True
+            # 中证2000 的 PB/PE 走 Wind，偶发单日坏点（突变 >25%）跳过写入，
+            # 避免历史序列被顶出假尖峰（比值图只依赖 PB，PE 坏点同样影响分位）。
+            if name in FREE_ONLY_INDICES:
+                _h = pepb_history.get(_history_sheet_name(name)) or {}
+                _last_pb = (_h.get("pb") or [None])[-1] if _h.get("pb") else None
+                _last_pe = (_h.get("pe") or [None])[-1] if _h.get("pe") else None
+                _spike = (
+                    (_last_pb and cur_pb and _last_pb > 0
+                     and abs(cur_pb - _last_pb) / _last_pb > 0.25)
+                    or (_last_pe and cur_pe and _last_pe > 0
+                        and abs(cur_pe - _last_pe) / _last_pe > 0.25)
+                )
+                if _spike:
+                    _write_ok = False
+                    print(f"⚠️ {name}：PB/PE 相对上一交易日突变"
+                          f"（PB {_last_pb} → {cur_pb}，PE {_last_pe} → {cur_pe}），"
+                          f"判定为坏点，本次跳过写入")
+            if _write_ok and append_history_entry(pepb_history, name, block["data_date"],
+                                                  cur_pe, cur_pb):
                 history_changed = True
                 print(f"{name} 已写入/纠正 {block['data_date']} 估值至内嵌历史序列")
             # 免费源指数只写当天一行，手动触发的 Action 会漏掉中间交易日，
