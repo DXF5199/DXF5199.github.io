@@ -1657,7 +1657,10 @@ def _apply_micro_daily(data_obj, trade_date):
     snap = None
     source = ""
     wv = None
-    if wind_configured():
+    # 官方 PB / 市值中位数只覆盖到 MICRO_OFFICIAL_END；此后 Wind 的自然语言取数
+    # 接口对 868008 返回的 PB 口径已与万得终端加权 PB 不一致（2026-11-16 起持续
+    # 偏低、且与中证2000 返回值重合），因此官方区间之外不再调用 Wind，直接自算。
+    if wind_configured() and trade_date <= MICRO_OFFICIAL_END:
         try:
             wv = wind_index_valuation("868008.WI", trade_date)
             if wv and wv.get("pb"):
@@ -1666,24 +1669,18 @@ def _apply_micro_daily(data_obj, trade_date):
                     print(f"微盘估值：Wind 返回日期 {wv['date']} 与目标 {trade_date} 不符，本次不采用。")
                 else:
                     mcap = wv.get("mcap")
+                    pb = wv["pb"]
+                    source = "Wind 官方（868008.WI 加权PB）"
                     if mcap is None:
                         # Wind 自 2026-11-13 起不再返回「成份股总市值中位数」。
-                        # 不能一味沿用上一次的值——那会让市值中位数曲线永久假平
-                        # （实测末端 12 个交易日全停在 19.71）。官方区间之外改用自算口径。
-                        if trade_date > MICRO_OFFICIAL_END:
-                            _self = fetch_micro_valuation_snapshot()
-                            if _self and _self.get("mcap"):
-                                mcap = _self["mcap"]
-                                print(f"微盘估值：Wind 未返回市值中位数，改用自算 {mcap} 亿元（PB 仍用 Wind）。")
+                        # 不能一味沿用上一次的值——那会让市值中位数曲线永久假平。
+                        prev = (data_obj.get("mcap_daily") or {}).get("value") or []
+                        mcap = prev[-1] if prev else None
                         if mcap is None:
-                            prev = (data_obj.get("mcap_daily") or {}).get("value") or []
-                            mcap = prev[-1] if prev else None
-                            if mcap is None:
-                                print(f"微盘估值：Wind 未返回市值中位数、本地也没有可沿用的值，{trade_date} 只写 PB。")
-                            else:
-                                print(f"微盘估值：Wind 未返回市值中位数，沿用上一次 {mcap} 亿元（PB 照常更新）。")
-                    snap = {"pb": wv["pb"], "mcap": mcap, "pe": wv.get("pe")}
-                    source = "Wind 官方（868008.WI 加权PB）"
+                            print(f"微盘估值：{trade_date} 无市值中位数可用，只写 PB。")
+                        else:
+                            print(f"微盘估值：{trade_date} 市值沿用上一次 {mcap} 亿元（PB 照常更新）。")
+                    snap = {"pb": pb, "mcap": mcap, "pe": wv.get("pe")}
         except Exception as e:
             print(f"⚠️ 微盘估值：Wind 官方接口失败，改走自算: {e}")
 
@@ -1695,14 +1692,6 @@ def _apply_micro_daily(data_obj, trade_date):
         if not snap:
             return False
         source = "脚本自算·全市场市值最小400只"
-        # 兜底值不覆盖已经存在的当日值：官方加权 PB 与「市值最小 400 只自算」是两个口径
-        # （实测同日 2.1332 vs 2.0606，差 3.5%，分位会从 66% 跳到 16%）。Wind 偶发失败时
-        # 若放任自算覆盖，页面上的 PB 曲线会来回跳口径，看分位的人会被误导。
-        _pbd0 = data_obj.get("pb_daily") or {}
-        if _pbd0.get("dates") and _pbd0["dates"][-1] == trade_date:
-            print(f"微盘估值：{trade_date} 已有 PB {_pbd0['pb'][-1]}，"
-                  f"自算兜底 {snap['pb']} 不覆盖（口径不同，避免来回跳）。")
-            return False
 
     changed = False
 
@@ -2682,6 +2671,18 @@ def backfill_free_only_pepb(history, index_name, end_date, lookback_days=24):
     cur = history.get(key) or {}
     pe = dict(zip(cur.get("dates") or [], cur.get("pe") or []))
     pb = dict(zip(cur.get("dates") or [], cur.get("pb") or []))
+    # 防护：Wind 偶发返回持续性坏段（如 2026-11-16 起中证2000 PB 从 2.2 错到 1.6，
+    # PE 从 36 错到 15.5）。这种「整段错」不像孤立突变，_drop_spike_outliers 拦不住；
+    # 用「与本地已有正常值在重叠日期上普遍偏差>25%」识别坏段，直接放弃本次补齐。
+    def _series_diverged(store, series):
+        common = [d for d in series if d in store and store[d] and store[d] > 0]
+        if len(common) < 3:
+            return False
+        bad = sum(1 for d in common if abs(series[d] - store[d]) / store[d] > 0.25)
+        return bad / len(common) > 0.5
+    if _series_diverged(pb, pb_map) or _series_diverged(pe, pe_map):
+        print(f"⚠️ {index_name}：Wind PE/PB 序列与本地值普遍偏差>25%，判定为坏段，放弃补齐")
+        return False
     added = corrected = 0
     for store, series in ((pb, pb_map), (pe, pe_map)):
         for d, v in series.items():
@@ -2691,8 +2692,12 @@ def backfill_free_only_pepb(history, index_name, end_date, lookback_days=24):
                 store[d] = v
                 added += 1
             elif store[d] and abs(store[d] - v) > 0.0005:
-                store[d] = v
-                corrected += 1
+                # 纠正已有值前做突变保护：单日偏差>25%不覆盖，避免坏值洗掉正确值
+                if store[d] > 0 and abs(store[d] - v) / store[d] <= 0.25:
+                    store[d] = v
+                    corrected += 1
+                else:
+                    print(f"⚠️ {index_name}：{d} Wind 值 {v} 与本地 {store[d]} 偏差>25%，保留本地")
     if not added and not corrected:
         return False
     alld = sorted(set(pe) | set(pb))
@@ -2912,12 +2917,33 @@ def fetch_index_metrics(all_data=None):
                 want_pb=want_pb, want_dy=want_dy)
             if not block:
                 continue
-            # 中证2000：PB 直接用 Wind 官方加权值覆盖自算值（用户要求，不做成分股自算）
+            # 中证2000：PB 优先用 Wind 官方加权值覆盖自算值，但要做「点位-PB 一致性」
+            # 校验——Wind 接口 2026-11-16 起偶发把 PB 返回成约 1.6 的持续性坏值
+            # （正确约 2.2：点位仅跌 3% 而 PB 跌 27%），此时不覆盖、保留自算值。
             if (name in FREE_ONLY_PB_OVERRIDE and want_pb and wind_val
                     and wind_val.get("pb") is not None):
-                block["pb"] = round(wind_val["pb"], 4)
-                block["pb_source"] = "Wind 官方加权"
-                print(f"{name}：PB 改用 Wind 官方加权值 {block['pb']}")
+                _wpb = round(wind_val["pb"], 4)
+                _use_wind_pb = True
+                _obj = all_data.get(name) or {}
+                _vals = _obj.get("values") or []
+                _dates = _obj.get("dates") or []
+                _prev_pb = (_obj.get("valuation") or {}).get("pb")
+                if trade_date in _dates and len(_vals) >= 2:
+                    _i = _dates.index(trade_date)
+                    if _i >= 1 and _vals[_i - 1] and _vals[_i]:
+                        _pt_chg = _vals[_i] / _vals[_i - 1] - 1
+                        if _prev_pb and _prev_pb > 0:
+                            _pb_chg = _wpb / _prev_pb - 1
+                            # PB 跌幅比点位跌幅多出 15 个百分点以上 → 判坏值
+                            if (_pb_chg - _pt_chg) < -0.15:
+                                _use_wind_pb = False
+                                print(f"⚠️ {name}：Wind PB {_wpb} 与点位涨跌幅"
+                                      f"（{_pt_chg:+.1%}）背离（PB {_pb_chg:+.1%}），"
+                                      f"判定坏值，保留自算 {block.get('pb')}")
+                if _use_wind_pb:
+                    block["pb"] = _wpb
+                    block["pb_source"] = "Wind 官方加权"
+                    print(f"{name}：PB 改用 Wind 官方加权值 {block['pb']}")
 
         if not industry:
             try:
