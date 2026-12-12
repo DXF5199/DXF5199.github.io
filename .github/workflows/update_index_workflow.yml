@@ -48,11 +48,11 @@ jobs:
           git config user.name 'github-actions[bot]'
           git config user.email 'github-actions[bot]@users.noreply.github.com'
 
-          # 逐个添加交付文件。仓库里可能没有「配置说明.md」（辅助文档，不是运行必需）：
+          # 逐个添加交付文件（HTML 工具 + 日更脚本）：
           # git add 一次列多个文件时，只要有一个路径在仓库里不存在，整条命令就会
           # 以 exit 128 失败（fatal: pathspec ... did not match any files），
           # 后面的 commit / push 全都不会执行。所以这里逐个判断存在性再添加。
-          for f in 指数分析工具.html auto_update_indices.py 配置说明.md; do
+          for f in 指数分析工具.html auto_update_indices.py; do
             if [ -e "$f" ]; then
               git add -- "$f"
             else
