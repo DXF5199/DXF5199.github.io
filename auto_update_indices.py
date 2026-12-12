@@ -42,11 +42,6 @@ INDEX_CONFIG = [
     # 中证国信价值全收益（H21052）：价格指数 931052，估值权重走中证官网免费文件；
     # 点位自 2026-11-13 起改取 Wind（H21052.CSI），与其余中证指数一致。
     {"code": "H21052", "name": "国信价值全收益", "source": "CSI", "wind_code": "H21052.CSI"},
-    # 价值100（国证价值100全收益 480081）：点位居国证官网。Wind 的指数档案里确有
-    # 480081.CNI（价值100R，基日 2012-12-31），但日线接口取不到任何 K 线；
-    # 只有价格指数 980081.CNI 有行情，而那是价格口径（差一个分红累积因子，
-    # 2026-11 实测 4362 vs 8081），不能用。国证官网当晚就发布，本来也不慢。
-    {"code": "480081", "name": "国证价值100全收益", "source": "CNI"},
     # 中证2000（全收益口径 932000CNY010）：点位改取 Wind（932000CNY010.CSI）；
     # 成份股权重、行业分布、PB/股息率仍走中证官网免费接口（free_only），
     # 只有「近10年 PE/PB 历史序列」中证官网不提供，首次嵌入时用 Wind 一次性补齐。
@@ -79,7 +74,6 @@ ETF_CONFIG = {
     "智选高股息全收益":   {"code": "159207", "market": "sz", "name": "高股息ETF广发"},
     "红利低波100全收益":  {"code": "159307", "market": "sz", "name": "红利低波100ETF博时"},
     "A500红利低波全收益": {"code": "560570", "market": "sh", "name": "A500红利ETF国联安"},
-    "国证价值100全收益":      {"code": "159263", "market": "sz", "name": "价值ETF易方达"},
     "标普红利低波50全收益": {"code": "515450", "market": "sh", "name": "红利低波50ETF南方"},
 }
 
@@ -93,7 +87,6 @@ VALUATION_CONFIG = {
     "红利低波100全收益": ("930955", "CSI"),
     "A500红利低波全收益": ("932422", "CSI"),
     "国信价值全收益": ("931052", "CSI"),
-    "国证价值100全收益": ("480081", "CNI"),
     "中证2000全收益": ("932000", "CSI"),
     # 标普官方不公开指数权重文件（需 SPICE 账号）：成份股/权重/总市值/申万行业
     # 一律走 Wind（见 WIND_COMPONENT_INDICES），按 ISO 周缓存、每周只刷一次省积分；
@@ -197,15 +190,12 @@ WIND_API_KEY = os.environ.get("WIND_API_KEY", "").strip()
 # 标普中国A股大盘红利低波50 全收益指数（Wind 代码）：点位唯一来源
 SP_WINDCODE = "SPCLLHCT.SPI"
 # 各指数的 Wind 官方代码：日频点位、加权估值走这条通道（ETF 行情不在此列，用新浪免费接口）。
-# 价值100 的 Wind 代码带 R 后缀（全收益），即 480081.CNI；
-# 98 开头（980081）是同名的价格指数，口径不同，不可混用。
 WIND_CODES = {
     "中证红利全收益": "H00922.CSI",
     "智选高股息全收益": "932305CNY010.CSI",
     "红利低波100全收益": "H20955.CSI",
     "A500红利低波全收益": "932422CNY010.CSI",
     "国信价值全收益": "H21052.CSI",
-    "国证价值100全收益": "480081.CNI",
     # 中证2000：日常「官方加权 PB」与「首次补齐历史 PE/PB 序列」都用这个代码。
     # 这里必须用价格指数 932000.CSI，不能用全收益 932000CNY010.CSI ——
     # Wind 对全收益代码只给 PB、PE 返回空，补历史时会丢一半数据。
@@ -222,14 +212,13 @@ WIND_CODES = {
 #   WIND      = 优先 Wind（与全收益点位同源、同时点、更及时），取不到再回退免费源
 #   WIND_ONLY = 只走 Wind；标普官网有 Akamai 防护、无免费源
 #   FREE      = 只走免费源；智选高股息 932305 在 Wind 无价格指数 K 线
-# 免费源类型按名称区分：国证价值100 走国证官网，其余走中证官网。
+# 免费源均走中证官网。
 PRICE_INDEX_CONFIG = {
     "中证红利全收益": ("000922", "WIND"),
     "智选高股息全收益": ("932305", "FREE"),
     "红利低波100全收益": ("930955", "WIND"),
     "A500红利低波全收益": ("932422", "WIND"),
     "国信价值全收益": ("931052", "WIND"),
-    "国证价值100全收益": ("980081", "WIND"),
     "标普红利低波50全收益": ("SPCLLHCP.SPI", "WIND_ONLY"),
 }
 # 价格指数的 Wind 代码：WIND / WIND_ONLY 策略取数用；FREE 策略暂不使用（保留备用，
@@ -240,7 +229,6 @@ PRICE_INDEX_WIND_CODES = {
     "红利低波100全收益": "930955.CSI",
     "A500红利低波全收益": "932422.CSI",
     "国信价值全收益": "931052.CSI",
-    "国证价值100全收益": "980081.CNI",
     "标普红利低波50全收益": "SPCLLHCP.SPI",
 }
 # 价格指数序列嵌入前端时的字段名（与全收益的 dates 对齐，缺失日为 null）
@@ -260,7 +248,7 @@ DY_TOTAL_WEIGHT = {"中证2000全收益"}
 # 页面列：PB｜PB 10年分位｜加权股息率｜成分股｜更新日期。各指数「只算、只存」自己
 # 需要的那几列，不需要的指标不取数、不写进 HTML（页面单元格显示「—」占位）：
 #   PB_ONLY_INDICES  中证2000 —— 只算 PB（PE 仅内部用来续算分位历史）
-#   DY_ONLY_INDICES  红利/高股息类 + 价值100 / 国信价值 —— 只算加权股息率，PE/PB 彻底移除
+#   DY_ONLY_INDICES  红利/高股息类 + 国信价值 —— 只算加权股息率，PE/PB 彻底移除
 #   纳斯达克100指数   —— 不展示任何估值，且不在 VALUATION_CONFIG 中，不产生请求
 #   万得微盘股指数    —— 不在 VALUATION_CONFIG，其 PB 由 _apply_micro_daily 单独处理
 PB_ONLY_INDICES = {
@@ -269,7 +257,7 @@ PB_ONLY_INDICES = {
 DY_ONLY_INDICES = {
     "中证红利全收益", "智选高股息全收益",
     "红利低波100全收益", "A500红利低波全收益", "标普红利低波50全收益",
-    "国证价值100全收益", "国信价值全收益",
+    "国信价值全收益",
 }
 # 仍需向 Wind 取「官方加权 PB」的指数（其余指数不再调用 Wind 估值接口）：
 #   中证2000 —— 点位与成份股仍走中证官网免费接口，只有 PB 直接用 Wind 官方值，
@@ -1255,26 +1243,6 @@ FUND_F10_HEADERS = {
 TRACKING_PERIODS = [("今年来", 0)]
 
 
-def fetch_cni_history(code):
-    """国证指数日频点位（近 60 天增量）。目前只服务价值100（480081）。
-
-    中证系点位 2026-11-13 起改走 Wind，这里只剩国证这一条免费源：
-    Wind 的全收益代码 480081.CNI 没有 K 线，价格指数 980081.CNI 又不能替代全收益口径。
-    """
-    url = "https://hq.cnindex.com.cn/market/market/getIndexDailyDataWithDataFormat"
-    end_str = now_cn().strftime("%Y-%m-%d")
-    start_str = (now_cn() - timedelta(days=60)).strftime("%Y-%m-%d")
-    params = {"indexCode": code, "startDate": start_str, "endDate": end_str, "frequency": "day"}
-    try:
-        r = _request_with_retry(url, params=params, timeout=15)
-        data = r.json()
-        if data.get("data") and data["data"].get("data"):
-            return {row[0]: float(row[5]) for row in data["data"]["data"]}
-    except Exception as e:
-        print(f"获取国证指数 {code} 历史行情失败: {e}")
-    return {}
-
-
 def fetch_csi_index_perf(code, start_date, end_date):
     """中证官网指数日频点位（免费，价格/全收益指数通用），返回 {YYYY-MM-DD: close}。
 
@@ -1331,26 +1299,6 @@ def fetch_csi_index_perf_full(code, first_date, last_date):
     return result
 
 
-def fetch_cni_index_daily(code, start_date, end_date):
-    """国证官网指数日频点位（免费），返回 {YYYY-MM-DD: close}。"""
-    url = "https://hq.cnindex.com.cn/market/market/getIndexDailyDataWithDataFormat"
-    params = {"indexCode": code, "startDate": start_date,
-              "endDate": end_date, "frequency": "day"}
-    r = _request_with_retry(url, params=params, timeout=20, headers=CNI_HEADERS)
-    data = r.json()
-    out = {}
-    rows = (data.get("data") or {}).get("data") or []
-    for row in rows:
-        try:
-            d = str(row[0])[:10]
-            v = float(row[5])
-            if d and v > 0:
-                out[d] = v
-        except (TypeError, ValueError, IndexError):
-            continue
-    return out
-
-
 def fetch_price_index_history(name, since_date):
     """取某指数「价格口径」的日频点位，优先 Wind、取不到再回退免费源。
 
@@ -1386,17 +1334,11 @@ def fetch_price_index_history(name, since_date):
             return {}
         print(f"    {name}：Wind 价格指数无数据，回退免费源")
 
-    # 免费源兜底：国证价值100 走国证官网，其余走中证官网。
-    if name == "国证价值100全收益":
-        if begin is None:
-            result = fetch_cni_index_daily(code, "2014-12-20", end)
-        else:
-            result = fetch_cni_index_daily(code, begin, end)
+    # 免费源兜底：中证官网。
+    if begin is None:
+        result = fetch_csi_index_perf_full(code, "2014-12-20", end)
     else:
-        if begin is None:
-            result = fetch_csi_index_perf_full(code, "2014-12-20", end)
-        else:
-            result = fetch_csi_index_perf(code, begin, end)
+        result = fetch_csi_index_perf(code, begin, end)
     return result
 
 
@@ -2231,7 +2173,7 @@ def compute_weighted_dividend_yield(rows, quotes, denominator="valid",
     按它加权就等于等权加权，不需要再人为摊成 1/N。
 
     require_pe_pb=True（默认）：个股需 PE>0、PB 与股息率同时有效才计入，剔除
-    亏损/缺数据的个股。只算股息率的指数（红利类、价值100、国信价值）应传
+    亏损/缺数据的个股。只算股息率的指数（红利类、国信价值）应传
     False——它们的 PE/PB 根本不出现在页面上，用 PE>0 当门槛会把「亏损但仍在
     分红」的个股错误剔除。实测各指数影响在 0.03 个百分点以内（国信价值本次
     100 只全部计入即 4.29%，与官网单张 4.45% 的差异来自估值日不同），但口径上
@@ -2855,7 +2797,7 @@ def fetch_index_metrics(all_data=None):
                     rows, weight_date = fetch_sp_weights()
                 else:
                     rows, weight_date = (
-                        fetch_cni_weights(code) if source == "CNI" else fetch_csi_weights(code)
+                        fetch_csi_weights(code)
                     )
                 quotes = fetch_stock_quotes([row[0] for row in rows])
             except Exception as e:  # 第三方文件结构变化不应中断整体更新
@@ -3078,7 +3020,7 @@ def update_html(file_path):
         last_saved_date = max(dates) if dates else None
         recent_data = {}
         sp_corrected = False  # 标普 Wind 末点/失效标记是否改动（改动则必须写回）
-        # 点位来源：配了 wind_code 的指数（中证系 8 只 + 价值100）全部走 Wind 官方日线。
+        # 点位来源：配了 wind_code 的指数（中证系）全部走 Wind 官方日线。
         # 中证官网 index-perf 要 T+1 上午才补前一日，Wind 收盘当晚就有；两边数值一致
         # （实测 H00922 2026-11-11：Wind 12046.6777 / 官网 12046.68），所以统一点位居 Wind，
         # 页面不会再出现「一半 D 日、一半 D-1 日」。取不到就保留旧值，等下次运行补齐。
@@ -3135,10 +3077,6 @@ def update_html(file_path):
                         print("标普指数：Wind 官方接口已恢复，失效标记已清除。")
                 else:
                     print("标普指数：Wind 官方接口未返回数据。")
-            elif source == "CNI":
-                # 价值100（国证价值100全收益 480081）：Wind 的 480081.CNI 取不到 K 线
-                # （价格指数 980081.CNI 有行情但差一个分红因子），只能走国证官网。
-                recent_data = fetch_cni_history(code)
             elif source == "US":
                 # 美股指数（如纳斯达克100）：腾讯行情日 K（免费，隔夜就有收盘）
                 recent_data = fetch_us_history(code, last_saved_date)
