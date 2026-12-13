@@ -58,6 +58,9 @@ INDEX_CONFIG = [
     # 点位只认 Wind 官方日频（SPCLLHCT.SPI）。早先版本的「515450 净值推算 + ypingcn
     # 周频校正」已移除：取不到就保留上一交易日收盘，等下次运行补齐。
     {"code": "SPCNALV50TR", "name": "标普红利低波50全收益", "source": "SP"},
+    # 标普中国A股红利机会指数（全收益 CSPSADRT）：成份股 100 只、股息率加权，
+    # 官网同样有 Akamai 防护无法程序化抓取，点位只认 Wind 官方日频（CSPSADRT.CI）。
+    {"code": "CSPSADRT", "name": "标普红利机会全收益", "source": "SP"},
     # 纳斯达克100指数（价格收益 NDX）：美股指数，数据源为腾讯行情日 K。
     # 注意为价格指数口径（不含股息再投资），与 A 股全收益指数口径不同。
     {"code": "usNDX", "name": "纳斯达克100指数", "source": "US"},
@@ -75,6 +78,7 @@ ETF_CONFIG = {
     "红利低波100全收益":  {"code": "159307", "market": "sz", "name": "红利低波100ETF博时"},
     "A500红利低波全收益": {"code": "560570", "market": "sh", "name": "A500红利ETF国联安"},
     "标普红利低波50全收益": {"code": "515450", "market": "sh", "name": "红利低波50ETF南方"},
+    "标普红利机会全收益":   {"code": "562060", "market": "sh", "name": "标普A股红利ETF华宝"},
 }
 
 # 指数估值（成分股权重加权）
@@ -90,8 +94,9 @@ VALUATION_CONFIG = {
     "中证2000全收益": ("932000", "CSI"),
     # 标普官方不公开指数权重文件（需 SPICE 账号）：成份股/权重/总市值/申万行业
     # 一律走 Wind（见 WIND_COMPONENT_INDICES），按 ISO 周缓存、每周只刷一次省积分；
-    # 515450 全持仓仅作 Wind 失败时的回退（滞后一个报告期，且是占净值比）。
+    # 跟踪 ETF 全持仓仅作 Wind 失败时的回退（滞后一个报告期，且是占净值比）。
     "标普红利低波50全收益": ("515450", "SP"),
+    "标普红利机会全收益": ("562060", "SP"),
 }
 
 CSI_WEIGHT_URL = (
@@ -187,8 +192,6 @@ def _request_with_retry(url, tries=3, sleep_seconds=1.5, **kwargs):
 # 该通道是点位与估值的唯一来源；失败时保留上一交易日的本地数据，不中断更新、也不做推算。
 WIND_MCP_URL = "https://mcp.wind.com.cn/vserver_wind_tools/mcp/"
 WIND_API_KEY = os.environ.get("WIND_API_KEY", "").strip()
-# 标普中国A股大盘红利低波50 全收益指数（Wind 代码）：点位唯一来源
-SP_WINDCODE = "SPCLLHCT.SPI"
 # 各指数的 Wind 官方代码：日频点位、加权估值走这条通道（ETF 行情不在此列，用新浪免费接口）。
 WIND_CODES = {
     "中证红利全收益": "H00922.CSI",
@@ -203,6 +206,7 @@ WIND_CODES = {
     "万得微盘股指数": "868008.WI",
     "万得微盘股日频等权指数": "8841431.WI",
     "标普红利低波50全收益": "SPCLLHCT.SPI",
+    "标普红利机会全收益": "CSPSADRT.CI",
     "纳斯达克100指数": "NDX.GI",
     "沪深300全收益": "H00300.CSI",
 }
@@ -220,6 +224,7 @@ PRICE_INDEX_CONFIG = {
     "A500红利低波全收益": ("932422", "WIND"),
     "国信价值全收益": ("931052", "WIND"),
     "标普红利低波50全收益": ("SPCLLHCP.SPI", "WIND_ONLY"),
+    "标普红利机会全收益": ("CSPSADRP.CI", "WIND_ONLY"),
 }
 # 价格指数的 Wind 代码：WIND / WIND_ONLY 策略取数用；FREE 策略暂不使用（保留备用，
 # 若日后 Wind 补上 932305 价格 K 线再切回 WIND）。
@@ -230,6 +235,7 @@ PRICE_INDEX_WIND_CODES = {
     "A500红利低波全收益": "932422.CSI",
     "国信价值全收益": "931052.CSI",
     "标普红利低波50全收益": "SPCLLHCP.SPI",
+    "标普红利机会全收益": "CSPSADRP.CI",
 }
 # 价格指数序列嵌入前端时的字段名（与全收益的 dates 对齐，缺失日为 null）
 PRICE_FIELD = "price_values"
@@ -257,7 +263,7 @@ PB_ONLY_INDICES = {
 DY_ONLY_INDICES = {
     "中证红利全收益", "智选高股息全收益",
     "红利低波100全收益", "A500红利低波全收益", "标普红利低波50全收益",
-    "国信价值全收益",
+    "标普红利机会全收益", "国信价值全收益",
 }
 # 仍需向 Wind 取「官方加权 PB」的指数（其余指数不再调用 Wind 估值接口）：
 #   中证2000 —— 点位与成份股仍走中证官网免费接口，只有 PB 直接用 Wind 官方值，
@@ -268,9 +274,9 @@ WIND_PB_INDICES = {
 }
 # 「免费源算 PE/股息率 + Wind 覆盖 PB」的指数：中证2000 属于此类
 FREE_ONLY_PB_OVERRIDE = {n for n in WIND_PB_INDICES if n in FREE_ONLY_INDICES}
-# 成份股/行业仍取 Wind 的指数：标普的 515450 持仓是滞后一期披露，
-# 用 Wind 的实时成份股更准（其余指数一律走中证/国证官网免费权重文件）
-WIND_COMPONENT_INDICES = {"标普红利低波50全收益"}
+# 成份股/行业仍取 Wind 的指数：标普系（红利低波50 / 红利机会）跟踪 ETF 的持仓
+# 是滞后一期披露，用 Wind 的实时成份股更准（其余指数一律走中证/国证官网免费权重文件）
+WIND_COMPONENT_INDICES = {"标普红利低波50全收益", "标普红利机会全收益"}
 
 
 def valuation_metrics(name):
@@ -1383,36 +1389,34 @@ def fetch_us_history(code, last_saved_date=None):
         print(f"抓取美股指数 {code} 历史行情失败: {e}")
     return {}
 
-# 标普红利低波50全收益（SP 源）：只认 Wind 官方日频（SPCLLHCT.SPI）。
-# 早先版本在 Wind 不可用时用跟踪 ETF（515450）累计净值推算点位、再靠 ypingcn 的
-# 周频官方点位校正漂移；累计净值未按再投资复利计息，误差会随交易日累积，
-# 已按要求移除：Wind 取不到就保留上一交易日收盘，等下次运行补齐。
-# 515450 仍用于「成份股画像」的权重回退（中报/年报全持仓），与点位无关。
-SP_PROXY_FUND_CODE = "515450"
+# 标普系指数（SP 源）：只认 Wind 官方日频。早先版本在 Wind 不可用时用跟踪 ETF
+# 累计净值推算点位、再靠 ypingcn 的周频官方点位校正漂移；累计净值未按再投资复利
+# 计息，误差会随交易日累积，已按要求移除：Wind 取不到就保留上一交易日收盘，等下次运行补齐。
+# 跟踪 ETF 仍用于「成份股画像」的权重回退（中报/年报全持仓），与点位无关。
 
 
-def fetch_sp_weights():
-    """从天天基金 jjcc 接口解析跟踪 ETF（515450）最新一期「全持仓」明细。
+def fetch_sp_weights(fund_code):
+    """从天天基金 jjcc 接口解析跟踪 ETF（fund_code）最新一期「全持仓」明细。
 
     **仅在 Wind 取不到标普指数权重时作回退**（Wind 正常时这条路径不会执行）：
-    标普道琼斯不公开权重文件，515450 的中报/年报全持仓是唯一免费近似，
+    标普道琼斯不公开权重文件，跟踪 ETF 的中报/年报全持仓是唯一免费近似，
     但它滞后一个报告期，且披露的是「占基金净值比」而非指数权重。
 
-    季报只披露前十大，中报/年报为全持仓（50 只 ≈ 指数成分股），
+    季报只披露前十大，中报/年报为全持仓（约等于指数成分股数），
     取股票数最多的报告期。返回 ([(symbol, 名称, 权重%, None)], 权重日期)。
     """
     url = (
         "https://fundf10.eastmoney.com/FundArchivesDatas.aspx"
-        f"?type=jjcc&code={SP_PROXY_FUND_CODE}&topline=100"
+        f"?type=jjcc&code={fund_code}&topline=100"
     )
     r = _request_with_retry(url, timeout=20, headers={
         "User-Agent": TENCENT_HEADERS["User-Agent"],
-        "Referer": f"https://fundf10.eastmoney.com/ccmx_{SP_PROXY_FUND_CODE}.html",
+        "Referer": f"https://fundf10.eastmoney.com/ccmx_{fund_code}.html",
     })
     r.encoding = "utf-8"
     match = re.search(r'content:"(.*?)"\s*,\s*arryear:', r.text, re.DOTALL)
     if not match:
-        raise ValueError("515450 持仓接口解析失败（apidata.content 缺失）")
+        raise ValueError(f"{fund_code} 持仓接口解析失败（apidata.content 缺失）")
     content = match.group(1).replace('\\"', '"')
 
     best = None  # (权重日期, rows, 行数)
@@ -1439,8 +1443,8 @@ def fetch_sp_weights():
         if rows_b and (best is None or len(rows_b) > best[2]):
             best = (dm.group(1), rows_b, len(rows_b))
     if not best or best[2] < 30:
-        raise ValueError("未找到 515450 全持仓报告期（中报/年报尚未披露）")
-    print(f"标普指数画像：使用 {SP_PROXY_FUND_CODE} 全持仓 {best[2]} 只（权重日 {best[0]}，滞后一个报告期）。")
+        raise ValueError(f"未找到 {fund_code} 全持仓报告期（中报/年报尚未披露）")
+    print(f"标普指数画像：使用 {fund_code} 全持仓 {best[2]} 只（权重日 {best[0]}，滞后一个报告期）。")
     return best[1], best[0]
 
 
@@ -2679,7 +2683,7 @@ def fetch_index_metrics(all_data=None):
     Wind 只用四处：
       1) 中证2000 的官方加权 PB（其余指标仍走中证官网免费接口，不按成份股自算 PB）；
       2) 中证2000 首次补齐历史 PE/PB 序列（中证官网不提供历史）；
-      3) 标普红利低波50 的实时成份股与申万行业（515450 持仓滞后一个报告期）；
+      3) 标普系指数（红利低波50 / 红利机会）的实时成份股与申万行业（跟踪 ETF 持仓滞后一个报告期）；
       4) 所有指数的申万行业分布（每周一次）。
     万得微盘股指数不在此循环，其 PB 由 update_html 里的 _apply_micro_daily 单独处理。
     各指数只算自己展示的那一项指标（valuation_metrics），不需要的指标不取数、不落库。
@@ -2743,7 +2747,7 @@ def fetch_index_metrics(all_data=None):
             print(f"{name}：成份股/估值用中证官网免费数据（点位已改 Wind）")
 
         # 成份股：默认走中证/国证官网权重文件（免费）；标普官方不公开权重文件、
-        # 515450 的持仓又滞后一个报告期且是「占净值比」而非指数权重，因此改用 Wind
+        # 跟踪 ETF 的持仓又滞后一个报告期且是「占净值比」而非指数权重，因此改用 Wind
         # 的实时指数成份股。标普半年才调样一次，成份股/市值/行业一律按 ISO 周缓存：
         # 同一周内重复运行（哪怕一天跑好几次）不再调用 Wind，一周固定只花
         # 1 次 get_financial_data（权重+市值）+ 2 次（申万一级/二级行业）。
@@ -2794,7 +2798,7 @@ def fetch_index_metrics(all_data=None):
         if not rows:
             try:
                 if source == "SP":
-                    rows, weight_date = fetch_sp_weights()
+                    rows, weight_date = fetch_sp_weights(code)
                 else:
                     rows, weight_date = (
                         fetch_csi_weights(code)
@@ -3041,10 +3045,10 @@ def update_html(file_path):
                     print(f"{name}：Wind 日线取到 {len(recent_data)} 个交易日，"
                           f"最新 {max(recent_data)} / {recent_data[max(recent_data)]:.2f}")
             elif source == "SP":
-                # 只认 Wind 官方日频（SPCLLHCT.SPI 标普中国A股大盘红利低波50全收益）。
-                # 早先版本在 Wind 不可用时用 515450 累计净值推算点位、再靠 ypingcn 的
-                # 周频官方点位校正漂移；推算误差随交易日累积，已按要求移除：
-                # 取不到就保留上一交易日收盘，等下次运行补齐。
+                # 只认 Wind 官方日频（标普红利低波50 → SPCLLHCT.SPI、标普红利机会 →
+                # CSPSADRT.CI，均从 WIND_CODES 取）。早先版本在 Wind 不可用时用跟踪 ETF
+                # 累计净值推算点位、再靠 ypingcn 的周频官方点位校正漂移；推算误差随交易日
+                # 累积，已按要求移除：取不到就保留上一交易日收盘，等下次运行补齐。
                 # 失败信息写进 sp_official_error，前端在指数页顶部提示「本轮未更新」。
                 try:
                     if not wind_configured():
@@ -3052,7 +3056,7 @@ def update_html(file_path):
                     begin = ((datetime.strptime(last_saved_date, "%Y-%m-%d")
                               - timedelta(days=5)).strftime("%Y-%m-%d")
                              if last_saved_date else "2015-01-01")
-                    data = wind_index_kline(SP_WINDCODE, begin, now_cn().strftime("%Y-%m-%d"))
+                    data = wind_index_kline(WIND_CODES.get(name), begin, now_cn().strftime("%Y-%m-%d"))
                 except Exception as e:
                     data = {}
                     err_today = now_cn().strftime("%Y-%m-%d")
