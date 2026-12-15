@@ -1146,6 +1146,44 @@ def fetch_fund_inception(code):
         return None
 
 
+def fetch_fund_nav_history(code):
+    """抓取天天基金「复权净值走势」，返回 {"dates": [...], "values": [...]}。
+
+    用 Data_netWorthTrend 的每日净值回报率 equityReturn（含分红再投资）复利累乘
+    得到复权净值序列，与全收益指数「分红再投资」口径一致，可同日直接对比；
+    前端「今年以来逐日跟踪走势」折线图用它归一化到上年末后与指数叠加。
+    注意：不能用 Data_ACWorthTrend 的累计净值——累计净值对分红只做绝对额加总、
+    不做再投资复利，红利基金分红多时误差可达 1 个百分点。
+    """
+    url = f"https://fund.eastmoney.com/pingzhongdata/{code}.js"
+    try:
+        response = requests.get(url, headers=FUND_F10_HEADERS, timeout=25)
+        response.encoding = "utf-8"
+        match = re.search(r"Data_netWorthTrend\s*=\s*(\[.*?\]);", response.text, re.S)
+        if not match:
+            return None
+        series = json.loads(match.group(1))
+        if not series:
+            return None
+        dates, values = [], []
+        cum = 1.0
+        for row in series:
+            try:
+                ts = row.get("x")
+                er = row.get("equityReturn") or 0
+                cum *= (1 + float(er) / 100)
+                dates.append(ts_to_date_cn(ts / 1000))
+                values.append(round(cum, 6))
+            except (TypeError, ValueError, OSError):
+                continue
+        if len(dates) < 2:
+            return None
+        return {"dates": dates, "values": values}
+    except (requests.RequestException, ValueError, TypeError) as e:
+        print(f"抓取基金 {code} 复权净值序列失败: {e}")
+        return None
+
+
 def build_tracking_block(data_obj, etf_meta):
     """组装「ETF 收益 vs 全收益指数收益」的阶段与年度对比数据。
 
@@ -1226,6 +1264,9 @@ def build_tracking_block(data_obj, etf_meta):
     skipped = [lbl for lbl, need in TRACKING_PERIODS
                if need and fund_age_years is not None and fund_age_years < need]
 
+    # 逐日累计净值（复权口径），供前端「今年以来逐日跟踪走势」折线图使用
+    nav_history = fetch_fund_nav_history(code)
+
     return {
         "fund_code": code,
         "fund_name": etf_meta.get("name", ""),
@@ -1234,6 +1275,7 @@ def build_tracking_block(data_obj, etf_meta):
         "source_url": f"http://fundf10.eastmoney.com/jdzf_{code}.html",
         "periods": periods,
         "years": years,
+        "nav": nav_history,
         "years_year": cur_year,
         "skipped_periods": skipped,
         "updated_at": now_cn().strftime("%Y-%m-%d %H:%M:%S"),
@@ -3236,6 +3278,7 @@ def update_html(file_path):
                 or previous_tracking.get("years_year") != tracking.get("years_year")
                 or previous_tracking.get("inception") != tracking.get("inception")
                 or previous_tracking.get("skipped_periods") != tracking.get("skipped_periods")
+                or previous_tracking.get("nav") != tracking.get("nav")
             ):
                 all_data[name]["tracking"] = tracking
                 updated_any = True
