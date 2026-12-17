@@ -1614,7 +1614,7 @@ def _micro_top400_eastmoney(trade_date):
     }
     params = {
         "reportName": "RPT_VALUEANALYSIS_DET",
-        "columns": "SECURITY_CODE,SECURITY_NAME_ABBR,TOTAL_MARKET_CAP,TRADE_DATE",
+        "columns": "SECURITY_CODE,SECURITY_NAME_ABBR,TOTAL_MARKET_CAP,PB_MRQ,TRADE_DATE",
         "filter": f"(TRADE_DATE='{trade_date}')",
         "sortColumns": "TOTAL_MARKET_CAP", "sortTypes": "1",
         "pageNumber": 1, "pageSize": 1000,
@@ -1634,13 +1634,14 @@ def _micro_top400_eastmoney(trade_date):
             if not code.startswith(("60", "68", "00", "30")):
                 continue
             mc = x.get("TOTAL_MARKET_CAP") or 0
+            pb = x.get("PB_MRQ") or 0
             if mc <= 0:
                 continue
             nm = x.get("SECURITY_NAME_ABBR") or ""
             up = nm.upper()
             if "ST" in up or "PT" in up or "退" in nm or "N" in up or "C" in up or "U" in up:
                 continue
-            vals.append((code, mc))
+            vals.append((code, mc, pb))
         if len(vals) < MICRO_TOP_N:
             return None
         return vals[:MICRO_TOP_N]
@@ -1654,7 +1655,25 @@ def fetch_micro_avg_mcap_eastmoney(trade_date):
     top = _micro_top400_eastmoney(trade_date)
     if not top:
         return None
-    return round(float(sum(mc for _, mc in top)) / len(top) / 1e8, 2)
+    return round(float(sum(t[1] for t in top)) / len(top) / 1e8, 2)
+
+
+def fetch_micro_selfcalc_eastmoney(trade_date):
+    """东财历史快照 -> 微盘口径整体法 PB 与平均市值（逐日自算，无插值）。
+
+    PB = Σ总市值 / Σ(总市值/市净率)（整体法） × 校准系数，与 2026-11 以后每日
+    更新、以及 2018 年以来回填的 pb_daily 完全同一口径。
+    返回 {"pb": float, "mcap_avg": float}，取不到返回 None。
+    """
+    top = _micro_top400_eastmoney(trade_date)
+    if not top:
+        return None
+    valid = [(mc, pb) for _, mc, pb in top if pb and pb > 0]
+    if len(valid) < 50:
+        return None
+    pbv = sum(mc for mc, _ in valid) / sum(mc / pb for mc, pb in valid) * MICRO_PB_CALIB
+    avg = sum(t[1] for t in top) / len(top) / 1e8
+    return {"pb": round(pbv, 4), "mcap_avg": round(avg, 2)}
 
 
 def fetch_micro_exec_increase(trade_date):
@@ -1667,7 +1686,7 @@ def fetch_micro_exec_increase(trade_date):
     top = _micro_top400_eastmoney(trade_date)
     if not top:
         return None
-    codes = {c for c, _ in top}
+    codes = {c for c, _, _ in top}
     url = "https://datacenter-web.eastmoney.com/api/data/v1/get"
     headers = {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124.0 Safari/537.36",
@@ -1777,6 +1796,54 @@ def fetch_micro_valuation_snapshot():
             "mcap_avg": round(mcap_avg, 2), "n": len(top)}
 
 
+def _backfill_micro_days(data_obj, trade_date, max_days=15):
+    """补齐 pb_daily / mcap_avg_daily 里漏跑的交易日（点位日历已有、估值缺失）。
+
+    手动触发 Action 或数据源停更几天后，只写最新一天会在曲线上留下空档；
+    这里按指数交易日历把中间日期逐日用东财历史快照自算补齐（最多 max_days 天）。
+    """
+    cal = data_obj.get("dates") or []
+    pbd = data_obj.get("pb_daily")
+    if not cal or not pbd or not pbd.get("dates"):
+        return False
+    last = pbd["dates"][-1]
+    have = set(pbd["dates"])
+    miss = [d for d in cal if last < d < trade_date and d not in have][-max_days:]
+    if not miss:
+        return False
+    val_idx = {d: i for i, d in enumerate(cal)}
+    rows = []
+    for d in miss:
+        em = fetch_micro_selfcalc_eastmoney(d)
+        if not em:
+            print(f"微盘估值补数：{d} 东财快照缺失，跳过")
+            continue
+        rows.append((d, em))
+    if not rows:
+        return False
+    ma = data_obj.get("mcap_avg_daily")
+    if ma is None:
+        ma = data_obj["mcap_avg_daily"] = {"dates": [], "value": [], "point": []}
+    have_ma = set(ma["dates"])
+    for d, em in rows:
+        idx = val_idx.get(d)
+        pt = data_obj["values"][idx] if idx is not None else None
+        pbd["dates"].append(d)
+        pbd["pb"].append(em["pb"])
+        pbd["point"].append(pt)
+        if d not in have_ma:
+            ma["dates"].append(d)
+            ma["value"].append(em["mcap_avg"])
+            ma["point"].append(pt)
+            have_ma.add(d)
+    for _s, _cols in ((pbd, ("dates", "pb", "point")), (ma, ("dates", "value", "point"))):
+        order = sorted(range(len(_s["dates"])), key=lambda i: _s["dates"][i])
+        for c in _cols:
+            _s[c] = [_s[c][i] for i in order]
+    print(f"微盘估值补数：补齐 {len(rows)} 个漏跑交易日（{rows[0][0]} ~ {rows[-1][0]}）")
+    return True
+
+
 def _apply_micro_daily(data_obj, trade_date):
     """写入当日 PB / 市值中位数到 pb_daily、mcap_daily（同日覆盖），并同步估值表。
 
@@ -1822,14 +1889,21 @@ def _apply_micro_daily(data_obj, trade_date):
         if trade_date <= MICRO_OFFICIAL_END:
             print(f"微盘估值：{trade_date} 仍在官方数据区间（≤{MICRO_OFFICIAL_END}），跳过。")
             return False
-        snap = fetch_micro_valuation_snapshot()
+        # 优先用东财历史快照自算（整体法 PB 与平均市值同一口径，能按历史日期任意回补）；
+        # 取不到时退回腾讯实时快照（只能用当日），避免行情源单点故障导致停更。
+        em = fetch_micro_selfcalc_eastmoney(trade_date)
+        if em:
+            prev_mc = (data_obj.get("mcap_daily") or {}).get("value") or []
+            snap = {"pb": em["pb"], "mcap": (prev_mc[-1] if prev_mc else None),
+                    "mcap_avg": em["mcap_avg"]}
+        else:
+            snap = fetch_micro_valuation_snapshot()
+            if snap:
+                em_avg = fetch_micro_avg_mcap_eastmoney(trade_date)
+                if em_avg is not None:
+                    snap["mcap_avg"] = em_avg
         if not snap:
             return False
-        # 平均市值改用东财历史快照口径（与 2016 年以来已回填的历史序列同一算法），
-        # 取不到才退回腾讯快照的均值，避免两段口径在拼接处出现台阶
-        em_avg = fetch_micro_avg_mcap_eastmoney(trade_date)
-        if em_avg is not None:
-            snap["mcap_avg"] = em_avg
         source = "脚本自算·全市场市值最小400只"
 
     changed = False
@@ -1856,6 +1930,10 @@ def _apply_micro_daily(data_obj, trade_date):
     point = None
     if trade_date in data_obj.get("dates", []):
         point = data_obj["values"][data_obj["dates"].index(trade_date)]
+
+    # 补齐上次更新到本次之间漏跑的交易日（避免只写最新一天、曲线中间留空档）
+    if _backfill_micro_days(data_obj, trade_date):
+        changed = True
 
     pbd = data_obj.get("pb_daily")
     # 用 Wind 的日频序列校正最近 12 天的历史值：单日快照查询会滞后一日，
