@@ -73,13 +73,29 @@ INDEX_CONFIG = [
 # 口径说明：指数为全收益口径，ETF 为价格口径且会现金分红除息，二者长期存在漂移。
 # 这里统一以“最新一期”的比价为基准做等比换算，用于给出当下可参考的价格位置。
 ETF_CONFIG = {
-    "中证红利全收益":     {"code": "515080", "market": "sh", "name": "中证红利ETF招商"},
-    "智选高股息全收益":   {"code": "159207", "market": "sz", "name": "高股息ETF广发"},
-    "红利低波100全收益":  {"code": "159307", "market": "sz", "name": "红利低波100ETF博时"},
-    "A500红利低波全收益": {"code": "560570", "market": "sh", "name": "A500红利ETF国联安"},
-    "中证红利价值全收益":   {"code": "563700", "market": "sh", "name": "红利价值ETF易方达"},
-    "标普红利低波50全收益": {"code": "515450", "market": "sh", "name": "红利低波50ETF南方"},
+    "中证红利全收益": [
+        {"code": "515080", "market": "sh", "name": "中证红利ETF招商"},
+        {"code": "515180", "market": "sh", "name": "红利ETF易方达"},
+    ],
+    "智选高股息全收益":   [{"code": "159207", "market": "sz", "name": "高股息ETF广发"}],
+    "红利低波100全收益":  [{"code": "159307", "market": "sz", "name": "红利低波100ETF博时"}],
+    "A500红利低波全收益": [
+        {"code": "560570", "market": "sh", "name": "A500红利ETF国联安"},
+        {"code": "563510", "market": "sh", "name": "A500红利低波ETF易方达"},
+    ],
+    "中证红利价值全收益":   [{"code": "563700", "market": "sh", "name": "红利价值ETF易方达"}],
+    "标普红利低波50全收益": [
+        {"code": "515450", "market": "sh", "name": "红利低波50ETF南方"},
+        {"code": "561450", "market": "sh", "name": "红利低波50ETF华泰柏瑞"},
+    ],
 }
+
+
+def etf_metas_of(value):
+    """兼容旧的单 ETF 字典写法，统一返回 ETF 配置列表。"""
+    if isinstance(value, dict):
+        return [value]
+    return list(value or [])
 
 # 指数估值（成分股权重加权）
 # 值为 (价格指数代码, 数据来源)：CSI=中证指数官网、CNI=国证指数官网。
@@ -918,10 +934,11 @@ def fetch_etf_quotes_batch_sina():
     （逐只请求极易触发 Forbidden 限流）。个别缺失的在 fetch_etf_quote
     里再按「东财 → 新浪单只」兜底。
     """
-    codes = [meta["code"] for meta in ETF_CONFIG.values()]
+    all_metas = [m for v in ETF_CONFIG.values() for m in etf_metas_of(v)]
+    codes = [meta["code"] for meta in all_metas]
     if not codes:
         return {}
-    symbols = ",".join(f"{meta['market']}{meta['code']}" for meta in ETF_CONFIG.values())
+    symbols = ",".join(f"{meta['market']}{meta['code']}" for meta in all_metas)
     url = "https://hq.sinajs.cn/list=" + symbols
     quotes = {}
     try:
@@ -1023,6 +1040,25 @@ def build_etf_block(data_obj, etf_meta, quote):
         "levels": levels,
         "updated_at": now_cn().strftime("%Y-%m-%d %H:%M:%S"),
     }
+
+
+def _etf_block_same(new_block, old_block):
+    """比较新旧 ETF 价格块（忽略每次运行都会变的 updated_at）。"""
+    if not new_block or not old_block:
+        return False
+    for k in ("code", "name", "price", "price_date", "levels", "current_drawdown"):
+        if new_block.get(k) != old_block.get(k):
+            return False
+    return True
+
+
+def _tracking_changed(prev, cur):
+    """比较新旧跟踪数据（忽略 updated_at），判断是否需要写回。"""
+    for k in ("fund_code", "fund_name", "inception", "periods", "years",
+              "years_year", "skipped_periods", "nav"):
+        if (prev or {}).get(k) != cur.get(k):
+            return True
+    return False
 
 
 def _parse_pct(raw):
@@ -1258,14 +1294,38 @@ def build_tracking_block(data_obj, etf_meta):
             "diff": round(fund_value - index_value, 2),
         })
 
+    # 逐日累计净值（复权口径），供前端「今年以来/成立以来逐日跟踪走势」折线图使用
+    nav_history = fetch_fund_nav_history(code)
+
+    # 当年新成立的基金（如 561450 成立于 2026-07）既没有完整年度，也没有可比的「今年来」，
+    # 此时用「成立以来」补一条对比：基金取复权净值首末值，指数取成立日（或之后首个交易日）至最新。
+    if not periods and not years and inception and nav_history:
+        nv_dates = nav_history.get("dates") or []
+        nv_vals = nav_history.get("values") or []
+        d_hist = data_obj.get("dates") or []
+        v_hist = data_obj.get("values") or []
+        if len(nv_dates) >= 2 and d_hist and len(d_hist) == len(v_hist):
+            start_date = nv_dates[0]
+            idx_start = None
+            for dt, val in zip(d_hist, v_hist):
+                if dt >= start_date and val:
+                    idx_start = val
+                    break
+            if idx_start and v_hist[-1]:
+                fund_ret = (nv_vals[-1] / nv_vals[0] - 1) * 100
+                idx_ret = (v_hist[-1] / idx_start - 1) * 100
+                periods.append({
+                    "period": "成立以来",
+                    "fund": round(fund_ret, 2),
+                    "index": round(idx_ret, 2),
+                    "diff": round(fund_ret - idx_ret, 2),
+                })
+
     if not periods and not years:
         return {}
 
     skipped = [lbl for lbl, need in TRACKING_PERIODS
                if need and fund_age_years is not None and fund_age_years < need]
-
-    # 逐日累计净值（复权口径），供前端「今年以来逐日跟踪走势」折线图使用
-    nav_history = fetch_fund_nav_history(code)
 
     return {
         "fund_code": code,
@@ -3494,54 +3554,72 @@ def update_html(file_path):
 
 
         # 同步对应 ETF 的最新收盘价，并重算「各回撤分位线 -> ETF 价格」的换算结果
-        etf_meta = ETF_CONFIG.get(name)
-        if etf_meta:
-            quote = fetch_etf_quote(etf_meta, batch_quotes)
-            if quote.get("price"):
-                block = build_etf_block(all_data[name], etf_meta, quote)
-                previous = all_data[name].get("etf") or {}
-                # 仅在价格/日期/分位线换算结果变化时写回，避免每日空跑产生无意义的提交
-                if block and (
-                    previous.get("price") != block.get("price")
-                    or previous.get("price_date") != block.get("price_date")
-                    or previous.get("levels") != block.get("levels")
-                    or previous.get("current_drawdown") != block.get("current_drawdown")
-                ):
-                    all_data[name]["etf"] = block
+        etf_cfg = ETF_CONFIG.get(name)
+        if etf_cfg:
+            etf_metas = etf_metas_of(etf_cfg)
+            prev_etfs = all_data[name].get("etfs") or []
+            if not prev_etfs and all_data[name].get("etf"):
+                prev_etfs = [all_data[name]["etf"]]
+            prev_by_code = {str(b.get("code")): b for b in prev_etfs if b}
+            prev_trs = all_data[name].get("trackings") or {}
+            if not prev_trs and all_data[name].get("tracking"):
+                prev_trs = {str(all_data[name]["tracking"].get("fund_code")): all_data[name]["tracking"]}
+
+            new_blocks = []
+            new_trackings = {}
+            for etf_meta in etf_metas:
+                code = etf_meta["code"]
+                prev_b = prev_by_code.get(code)
+                quote = fetch_etf_quote(etf_meta, batch_quotes)
+                block = build_etf_block(all_data[name], etf_meta, quote) if quote.get("price") else {}
+                if block and not _etf_block_same(block, prev_b):
+                    new_blocks.append(block)
                     updated_any = True
                     print(
-                        f"{name} ↔ {etf_meta['code']} 现价 {block['price']}"
+                        f"{name} ↔ {code} 现价 {block['price']}"
                         f"（{block.get('price_date')}）：分位线对应价格已同步"
                     )
-            else:
-                etf_missing.append(f"{name}({etf_meta['code']})")
+                else:
+                    if block or prev_b:
+                        new_blocks.append(prev_b or block)
+                    if not block:
+                        etf_missing.append(f"{name}({code})")
 
-            # 同步「ETF 收益 vs 全收益指数收益」的跟踪对比数据（来源：天天基金）
-            try:
-                tracking = build_tracking_block(all_data[name], etf_meta)
-            except Exception as e:  # 第三方页面结构变化不应中断整体更新
-                print(f"⚠️ {name} 跟踪对比数据计算失败: {e}")
-                tracking = {}
-            # 仅比较实质字段，忽略每次运行都会变化的 updated_at，避免每日空跑产生无意义提交
-            previous_tracking = all_data[name].get("tracking") or {}
-            if tracking and (
-                previous_tracking.get("periods") != tracking.get("periods")
-                or previous_tracking.get("years") != tracking.get("years")
-                or previous_tracking.get("years_year") != tracking.get("years_year")
-                or previous_tracking.get("inception") != tracking.get("inception")
-                or previous_tracking.get("skipped_periods") != tracking.get("skipped_periods")
-                or previous_tracking.get("nav") != tracking.get("nav")
-            ):
-                all_data[name]["tracking"] = tracking
-                updated_any = True
-                hit = [p for p in tracking["periods"] if p["diff"] is not None]
-                latest_year = tracking["years"][0] if tracking["years"] else None
-                extra = (
-                    f"｜{latest_year['year']}年 基金 {latest_year['fund']}% vs 指数 {latest_year['index']}%"
-                    if latest_year and latest_year["fund"] is not None
-                    else ""
-                )
-                print(f"{name} 跟踪数据已同步（{len(hit)} 个阶段 / {len(tracking['years'])} 个年度）{extra}")
+                # 同步「ETF 收益 vs 全收益指数收益」的跟踪对比数据（来源：天天基金）
+                prev_tr = prev_trs.get(code) or {}
+                try:
+                    tr_src = dict(all_data[name])
+                    tr_src["tracking"] = prev_tr
+                    tracking = build_tracking_block(tr_src, etf_meta)
+                except Exception as e:  # 第三方页面结构变化不应中断整体更新
+                    print(f"⚠️ {name} 跟踪对比数据计算失败: {e}")
+                    tracking = {}
+                if tracking and _tracking_changed(prev_tr, tracking):
+                    new_trackings[code] = tracking
+                    updated_any = True
+                    hit = [p for p in tracking["periods"] if p["diff"] is not None]
+                    latest_year = tracking["years"][0] if tracking["years"] else None
+                    extra = (
+                        f"｜{latest_year['year']}年 基金 {latest_year['fund']}% vs 指数 {latest_year['index']}%"
+                        if latest_year and latest_year["fund"] is not None
+                        else ""
+                    )
+                    print(f"{name}[{code}] 跟踪数据已同步（{len(hit)} 个阶段 / {len(tracking['years'])} 个年度）{extra}")
+                elif prev_tr:
+                    new_trackings[code] = prev_tr
+
+            if new_blocks:
+                if "etfs" not in all_data[name]:
+                    updated_any = True  # 首次迁移到多 ETF 结构时需落盘
+                all_data[name]["etfs"] = new_blocks
+                all_data[name]["etf"] = new_blocks[0]
+            if new_trackings:
+                if "trackings" not in all_data[name]:
+                    updated_any = True
+                all_data[name]["trackings"] = new_trackings
+                primary_code = etf_metas[0]["code"]
+                if primary_code in new_trackings:
+                    all_data[name]["tracking"] = new_trackings[primary_code]
 
     if etf_missing:
         print(f"⚠️ 本轮有 {len(etf_missing)} 只 ETF 未取到有效报价（盘前运行或接口异常），"
