@@ -1601,11 +1601,154 @@ def _tencent_batch(batch):
         return []
 
 
+def _micro_top400_eastmoney(trade_date):
+    """东财历史估值快照 -> 微盘口径成分股 [(code, 总市值元)]（按总市值升序取前 400 只）。
+
+    口径与 allData 里 2016 年以来的回填序列一致：沪深 A 股（60/68/00/30 开头），
+    剔除 ST/PT/退市与名称带 N/C/U 的新股。失败返回 None。
+    """
+    url = "https://datacenter-web.eastmoney.com/api/data/v1/get"
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124.0 Safari/537.36",
+        "Referer": "https://data.eastmoney.com/",
+    }
+    params = {
+        "reportName": "RPT_VALUEANALYSIS_DET",
+        "columns": "SECURITY_CODE,SECURITY_NAME_ABBR,TOTAL_MARKET_CAP,TRADE_DATE",
+        "filter": f"(TRADE_DATE='{trade_date}')",
+        "sortColumns": "TOTAL_MARKET_CAP", "sortTypes": "1",
+        "pageNumber": 1, "pageSize": 1000,
+    }
+    try:
+        resp = requests.get(url, params=params, headers=headers, timeout=20)
+        res = (resp.json() or {}).get("result")
+        rows = (res or {}).get("data") or []
+        if not rows:
+            return None
+        row_date = str(rows[0].get("TRADE_DATE") or "")[:10]
+        if row_date != trade_date:
+            return None
+        vals = []
+        for x in rows:
+            code = str(x.get("SECURITY_CODE") or "")
+            if not code.startswith(("60", "68", "00", "30")):
+                continue
+            mc = x.get("TOTAL_MARKET_CAP") or 0
+            if mc <= 0:
+                continue
+            nm = x.get("SECURITY_NAME_ABBR") or ""
+            up = nm.upper()
+            if "ST" in up or "PT" in up or "退" in nm or "N" in up or "C" in up or "U" in up:
+                continue
+            vals.append((code, mc))
+        if len(vals) < MICRO_TOP_N:
+            return None
+        return vals[:MICRO_TOP_N]
+    except Exception as e:
+        print(f"微盘估值：东财成分股快照取数失败 {trade_date}: {e}")
+        return None
+
+
+def fetch_micro_avg_mcap_eastmoney(trade_date):
+    """东财历史估值快照 -> 微盘口径「平均市值」（全市场总市值最小 400 只的算术平均，亿元）。"""
+    top = _micro_top400_eastmoney(trade_date)
+    if not top:
+        return None
+    return round(float(sum(mc for _, mc in top)) / len(top) / 1e8, 2)
+
+
+def fetch_micro_exec_increase(trade_date):
+    """东财高管持股变动 -> 当日微盘成分股中高管增持的股票家数（见底信号）。
+
+    增持定义：CHANGE_SHARES > 0（董事/监事/高管及亲属通过二级市场增持），
+    同一只股票当日多人/多笔增持只计 1 家。
+    返回 {"count": 家数, "count_self": 本人增持家数, "amount": 增持金额(亿元)}；失败返回 None。
+    """
+    top = _micro_top400_eastmoney(trade_date)
+    if not top:
+        return None
+    codes = {c for c, _ in top}
+    url = "https://datacenter-web.eastmoney.com/api/data/v1/get"
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124.0 Safari/537.36",
+        "Referer": "https://data.eastmoney.com/",
+    }
+    params = {
+        "reportName": "RPT_EXECUTIVE_HOLD_DETAILS",
+        "columns": "SECURITY_CODE,CHANGE_DATE,CHANGE_SHARES,CHANGE_AMOUNT,PERSON_DSE_RELATION",
+        "filter": f"(CHANGE_DATE='{trade_date}')(CHANGE_SHARES>0)",
+        "sortColumns": "CHANGE_DATE", "sortTypes": "-1",
+        "pageNumber": 1, "pageSize": 500,
+    }
+    try:
+        resp = requests.get(url, params=params, headers=headers, timeout=20)
+        res = (resp.json() or {}).get("result")
+        rows = (res or {}).get("data") or []
+        hits = {}
+        for x in rows:
+            code = str(x.get("SECURITY_CODE") or "")
+            if code not in codes:
+                continue
+            rel = x.get("PERSON_DSE_RELATION") or ""
+            amt = float(x.get("CHANGE_AMOUNT") or 0)
+            h = hits.setdefault(code, {"self": False, "amount": 0.0})
+            if "本人" in rel:
+                h["self"] = True
+            h["amount"] += amt
+        return {
+            "count": len(hits),
+            "count_self": sum(1 for h in hits.values() if h["self"]),
+            "amount": round(sum(h["amount"] for h in hits.values()) / 1e8, 2),
+        }
+    except Exception as e:
+        print(f"微盘高管增持：取数失败 {trade_date}: {e}")
+        return None
+
+
+def update_micro_exec_inc(data_obj, trade_date, max_catchup=15):
+    """把当日（及漏跑的最近交易日）微盘成分股高管增持家数写入 exec_inc_daily。"""
+    ed = data_obj.get("exec_inc_daily")
+    if ed is None:
+        ed = data_obj["exec_inc_daily"] = {"dates": [], "count": [], "count_self": [], "amount": []}
+    for k in ("dates", "count", "count_self", "amount"):
+        ed.setdefault(k, [])
+    last = ed["dates"][-1] if ed["dates"] else ""
+    # 用指数交易日历补齐漏跑的交易日（手动触发 Action 常见间隔几天）
+    cand = [d for d in (data_obj.get("dates") or []) if d > last and d <= trade_date]
+    if trade_date not in cand:
+        cand.append(trade_date)
+    cand = sorted(set(cand))[-max_catchup:]
+    changed = False
+    for d in cand:
+        r = fetch_micro_exec_increase(d)
+        if r is None:
+            print(f"微盘高管增持：{d} 取数失败，跳过")
+            continue
+        if ed["dates"] and d == ed["dates"][-1]:
+            # 同日重跑：覆盖（数据可能从 0 家补成最终值）
+            if (ed["count"][-1] != r["count"] or ed["count_self"][-1] != r["count_self"]
+                    or abs(ed["amount"][-1] - r["amount"]) > 0.005):
+                ed["count"][-1] = r["count"]
+                ed["count_self"][-1] = r["count_self"]
+                ed["amount"][-1] = r["amount"]
+                changed = True
+                print(f"微盘高管增持 {d}：{r['count']} 家（本人 {r['count_self']} 家，{r['amount']} 亿元，更新）")
+            continue
+        if not ed["dates"] or d > ed["dates"][-1]:
+            ed["dates"].append(d)
+            ed["count"].append(r["count"])
+            ed["count_self"].append(r["count_self"])
+            ed["amount"].append(r["amount"])
+            changed = True
+            print(f"微盘高管增持 {d}：{r['count']} 家（本人 {r['count_self']} 家，{r['amount']} 亿元）")
+    return changed
+
+
 def fetch_micro_valuation_snapshot():
-    """全市场快照 -> 万得微盘股口径的 (PB, 市值中位数)。
+    """全市场快照 -> 万得微盘股口径的 (PB, 市值中位数, 平均市值)。
 
     PB 用法：Σ总市值 / Σ(总市值/市净率)，即整体法；再乘校准系数对齐万得加权 PB。
-    返回 {"pb": float, "mcap": float, "n": int}，抓取不足时返回 None。
+    返回 {"pb": float, "mcap": float, "mcap_avg": float, "n": int}，抓取不足时返回 None。
     """
     codes = []
     for lo, hi in ((600000, 604000), (605000, 606000), (688000, 689000)):
@@ -1625,10 +1768,13 @@ def fetch_micro_valuation_snapshot():
     rows.sort(key=lambda x: x[1])
     top = rows[:MICRO_TOP_N]
     mcap_med = float(np.median([r[1] for r in top]))
+    mcap_avg = float(np.mean([r[1] for r in top]))
     pb_agg = sum(r[1] for r in top) / sum(r[1] / r[2] for r in top)
     print(f"微盘估值自算：{len(rows)} 只中取最小 {len(top)} 只，"
-          f"整体PB {pb_agg:.4f}（校准后 {pb_agg * MICRO_PB_CALIB:.4f}），市值中位 {mcap_med:.2f} 亿元")
-    return {"pb": round(pb_agg * MICRO_PB_CALIB, 4), "mcap": round(mcap_med, 2), "n": len(top)}
+          f"整体PB {pb_agg:.4f}（校准后 {pb_agg * MICRO_PB_CALIB:.4f}），"
+          f"市值中位 {mcap_med:.2f} 亿元，均值 {mcap_avg:.2f} 亿元")
+    return {"pb": round(pb_agg * MICRO_PB_CALIB, 4), "mcap": round(mcap_med, 2),
+            "mcap_avg": round(mcap_avg, 2), "n": len(top)}
 
 
 def _apply_micro_daily(data_obj, trade_date):
@@ -1679,6 +1825,11 @@ def _apply_micro_daily(data_obj, trade_date):
         snap = fetch_micro_valuation_snapshot()
         if not snap:
             return False
+        # 平均市值改用东财历史快照口径（与 2016 年以来已回填的历史序列同一算法），
+        # 取不到才退回腾讯快照的均值，避免两段口径在拼接处出现台阶
+        em_avg = fetch_micro_avg_mcap_eastmoney(trade_date)
+        if em_avg is not None:
+            snap["mcap_avg"] = em_avg
         source = "脚本自算·全市场市值最小400只"
 
     changed = False
@@ -1687,7 +1838,7 @@ def _apply_micro_daily(data_obj, trade_date):
     # 点位（get_index_kline）T+1 滞后、而估值日可能因探测回退（如 15:00 前把
     # 「未收盘的今天」退回上一交易日），旧数据里可能残留未来日期的占位点；
     # 这里统一裁掉，保证序列最末日不越过本次估值目标日。
-    for _skey in ("pb_daily", "mcap_daily"):
+    for _skey in ("pb_daily", "mcap_daily", "mcap_avg_daily"):
         _s = data_obj.get(_skey)
         if not _s or not _s.get("dates"):
             continue
@@ -1768,6 +1919,24 @@ def _apply_micro_daily(data_obj, trade_date):
             md["point"].append(point)
             changed = True
 
+    # 平均市值（全市场市值最小 400 只的算术平均）——全区间自算：2016-12 起的历史已在
+    # HTML 中预置（2018-01 起日频、此前周频），此后每个交易日在此追加。
+    # 当日优先取东财历史快照口径（见 fetch_micro_avg_mcap_eastmoney），取不到退回腾讯快照。
+    ma = data_obj.get("mcap_avg_daily")
+    if ma is None:
+        ma = data_obj["mcap_avg_daily"] = {"dates": [], "value": [], "point": []}
+    if snap.get("mcap_avg") is not None:
+        if ma["dates"] and ma["dates"][-1] == trade_date:
+            if abs(ma["value"][-1] - snap["mcap_avg"]) > 0.005:
+                ma["value"][-1] = snap["mcap_avg"]
+                ma["point"][-1] = point
+                changed = True
+        elif not ma["dates"] or trade_date > ma["dates"][-1]:
+            ma["dates"].append(trade_date)
+            ma["value"].append(snap["mcap_avg"])
+            ma["point"].append(point)
+            changed = True
+
     val = data_obj.setdefault("valuation", {})
     # 分位样本一律取「近 10 年」。pb_daily 已覆盖 2016-11 起的日频，直接用；
     # 若历史尚未补齐（点数过少），回退到「周频历史 + 近年日频」拼接，避免口径缩水。
@@ -1795,7 +1964,7 @@ def _apply_micro_daily(data_obj, trade_date):
         val["updated_at"] = now_cn().strftime("%Y-%m-%d %H:%M:%S")
         changed = True
     print(f"微盘估值已写入 {trade_date}：PB {snap['pb']}（分位 {pct}%），"
-          f"市值中位 {snap['mcap']} 亿元，来源 {source}")
+          f"市值中位 {snap['mcap']} 亿元（均值 {snap.get('mcap_avg')} 亿元），来源 {source}")
     return changed
 
 
@@ -3239,6 +3408,11 @@ def update_html(file_path):
                       f"估值按 {micro_trade_date} 写入（点位稍后由 Wind 补齐）")
             if _apply_micro_daily(all_data[name], micro_trade_date):
                 updated_any = True
+            try:
+                if update_micro_exec_inc(all_data[name], micro_trade_date):
+                    updated_any = True
+            except Exception as e:
+                print(f"⚠️ 微盘高管增持统计失败: {e}")
 
 
         # 同步对应 ETF 的最新收盘价，并重算「各回撤分位线 -> ETF 价格」的换算结果
