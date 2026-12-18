@@ -80,13 +80,12 @@ ETF_CONFIG = {
     "智选高股息全收益":   [{"code": "159207", "market": "sz", "name": "高股息ETF广发"}],
     "红利低波100全收益":  [{"code": "159307", "market": "sz", "name": "红利低波100ETF博时"}],
     "A500红利低波全收益": [
-        {"code": "560570", "market": "sh", "name": "A500红利ETF国联安"},
         {"code": "563510", "market": "sh", "name": "A500红利低波ETF易方达"},
+        {"code": "560570", "market": "sh", "name": "A500红利ETF国联安"},
     ],
     "中证红利价值全收益":   [{"code": "563700", "market": "sh", "name": "红利价值ETF易方达"}],
     "标普红利低波50全收益": [
         {"code": "515450", "market": "sh", "name": "红利低波50ETF南方"},
-        {"code": "561450", "market": "sh", "name": "红利低波50ETF华泰柏瑞"},
     ],
 }
 
@@ -1220,6 +1219,46 @@ def fetch_fund_nav_history(code):
         return None
 
 
+def _aligned_ytd(data_obj, nav_history):
+    """基金与全收益指数「今年来」按同一截止日对齐计算。
+
+    基金取复权净值（Data_netWorthTrend 的 equityReturn 累乘，含分红再投资），
+    指数取全收益点位；截止日取 min(基金最新净值日, 指数最新交易日)，基准为
+    上一自然年最后一个交易日（若当日无数据则取其前最后一个交易日）。
+    返回 {"fund": .., "index": .., "end_date": ..} 或 None。
+
+    这样做的原因：天天基金「阶段涨幅-今年来」按基金最新已披露净值日计算，
+    而基金净值披露常比指数点位晚一个交易日（尤其晚间 21 点前后运行 Action 时），
+    若直接拿它去减指数当日「今年来」，会凭空多出约 0.5~2pp 的假跟踪差。
+    """
+    if not nav_history:
+        return None
+    idx_dates = data_obj.get("dates") or []
+    idx_vals = data_obj.get("values") or []
+    nv_dates = nav_history.get("dates") or []
+    nv_vals = nav_history.get("values") or []
+    if len(idx_dates) < 2 or len(nv_dates) < 2:
+        return None
+
+    def at_or_before(dates, vals, target):
+        i = bisect_left(dates, target)
+        if i < len(dates) and dates[i] == target:
+            return vals[i]
+        return vals[i - 1] if i > 0 else None
+
+    end_date = min(idx_dates[-1], nv_dates[-1])
+    ref_date = f"{int(end_date[:4]) - 1}-12-31"
+    idx_end = at_or_before(idx_dates, idx_vals, end_date)
+    idx_ref = at_or_before(idx_dates, idx_vals, ref_date)
+    nv_end = at_or_before(nv_dates, nv_vals, end_date)
+    nv_ref = at_or_before(nv_dates, nv_vals, ref_date)
+    if not (idx_end and idx_ref and nv_end and nv_ref):
+        return None
+    fund = round((nv_end / nv_ref - 1) * 100, 2)
+    index = round((idx_end / idx_ref - 1) * 100, 2)
+    return {"fund": fund, "index": index, "end_date": end_date}
+
+
 def build_tracking_block(data_obj, etf_meta):
     """组装「ETF 收益 vs 全收益指数收益」的阶段与年度对比数据。
 
@@ -1236,6 +1275,8 @@ def build_tracking_block(data_obj, etf_meta):
         prev = {}
     index_returns = compute_index_returns(data_obj)
     fund_periods = fetch_fund_period_returns(code)
+    # 复权净值序列提前取好：既用于「今年来」同日对齐计算，也用于「成立以来」回退与前端逐日走势图
+    nav_history = fetch_fund_nav_history(code)
 
     # 成立日永不变：已有则直接复用，省 1 次请求
     inception = prev.get("inception") or fetch_fund_inception(code)
@@ -1263,12 +1304,24 @@ def build_tracking_block(data_obj, etf_meta):
         ytd_ref = f"{int(last_date_str[:4]) - 1}-12-31"
         ytd_ok = inception <= ytd_ref
 
+    # 「今年来」优先用同日对齐口径（基金复权净值 vs 全收益指数同截止日），
+    # 对齐失败再回退到天天基金阶段涨幅 vs 指数当日口径。
+    aligned_ytd = _aligned_ytd(data_obj, nav_history) if ytd_ok else None
+
     periods = []
     for label, need_years in TRACKING_PERIODS:
         if label == "今年来" and not ytd_ok:
             continue  # 基金在当年才成立，「今年来」不可比
         if fund_age_years is not None and need_years and fund_age_years < need_years:
             continue  # 存续不足，该阶段不可比
+        if label == "今年来" and aligned_ytd:
+            periods.append({
+                "period": label,
+                "fund": aligned_ytd["fund"],
+                "index": aligned_ytd["index"],
+                "diff": round(aligned_ytd["fund"] - aligned_ytd["index"], 2),
+            })
+            continue
         fund_value = fund_periods.get(label)
         index_value = index_returns["periods"].get(label)
         if fund_value is None or index_value is None:
@@ -1294,10 +1347,7 @@ def build_tracking_block(data_obj, etf_meta):
             "diff": round(fund_value - index_value, 2),
         })
 
-    # 逐日累计净值（复权口径），供前端「今年以来/成立以来逐日跟踪走势」折线图使用
-    nav_history = fetch_fund_nav_history(code)
-
-    # 当年新成立的基金（如 561450 成立于 2026-07）既没有完整年度，也没有可比的「今年来」，
+    # 当年新成立的基金既没有完整年度，也没有可比的「今年来」，
     # 此时用「成立以来」补一条对比：基金取复权净值首末值，指数取成立日（或之后首个交易日）至最新。
     if not periods and not years and inception and nav_history:
         nv_dates = nav_history.get("dates") or []
