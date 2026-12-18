@@ -1053,76 +1053,15 @@ def _etf_block_same(new_block, old_block):
 
 def _tracking_changed(prev, cur):
     """比较新旧跟踪数据（忽略 updated_at），判断是否需要写回。"""
-    for k in ("fund_code", "fund_name", "inception", "periods", "years",
+    for k in ("fund_code", "fund_name", "inception", "source", "periods", "years",
               "years_year", "skipped_periods", "nav"):
         if (prev or {}).get(k) != cur.get(k):
             return True
     return False
 
 
-def _parse_pct(raw):
-    """把 '5.96%' 这类文本转成浮点数；'---' 或空值返回 None。"""
-    if raw is None:
-        return None
-    text = str(raw).strip().replace("%", "").replace(",", "")
-    if text in ("", "---", "--", "-"):
-        return None
-    try:
-        return float(text)
-    except ValueError:
-        return None
-
-
-def fetch_fund_period_returns(code):
-    """抓取天天基金「阶段涨幅」，返回 {阶段名: 收益率(%)}。"""
-    url = "https://fundf10.eastmoney.com/FundArchivesDatas.aspx"
-    params = {"type": "jdzf", "code": code, "to": "", "per": "1", "sdate": "", "edate": ""}
-    headers = dict(FUND_F10_HEADERS, Referer=f"https://fundf10.eastmoney.com/jdzf_{code}.html")
-    result = {}
-    try:
-        response = requests.get(url, params=params, headers=headers, timeout=25)
-        response.encoding = "utf-8"
-        for block in re.findall(r"<ul>(.*?)</ul>", response.text, re.S):
-            title = re.search(r"class='title'>([^<]*)<", block)
-            values = re.findall(r"<li class='tor[^']*'>([^<]*)<", block)
-            if not title or not values:
-                continue
-            pct = _parse_pct(values[0])  # 第一个数值列即“涨幅”
-            if pct is not None:
-                result[title.group(1).strip()] = pct
-    except (requests.RequestException, ValueError, TypeError) as e:
-        print(f"抓取基金 {code} 阶段涨幅失败: {e}")
-    return result
-
-
-def fetch_fund_year_returns(code):
-    """抓取天天基金「年度涨幅」，返回 {年份字符串: 收益率(%)}。"""
-    url = "https://fundf10.eastmoney.com/FundArchivesDatas.aspx"
-    params = {"type": "yearzf", "code": code, "to": "", "per": "1", "sdate": "", "edate": ""}
-    headers = dict(FUND_F10_HEADERS, Referer=f"https://fundf10.eastmoney.com/jdzf_{code}.html")
-    result = {}
-    try:
-        response = requests.get(url, params=params, headers=headers, timeout=25)
-        response.encoding = "utf-8"
-        text = response.text
-        year_headers = re.findall(r"<th>(\d{4})年度</th>", text)
-        values_row = []
-        for tr in re.findall(r"<tr>(.*?)</tr>", text, re.S):
-            cells = [re.sub(r"<[^>]+>", "", x).strip() for x in re.findall(r"<td[^>]*>(.*?)</td>", tr, re.S)]
-            if cells and cells[0] == "阶段涨幅":
-                values_row = cells[1:]
-                break
-        for year, raw in zip(year_headers, values_row):
-            pct = _parse_pct(raw)
-            if pct is not None:
-                result[year] = pct
-    except (requests.RequestException, ValueError, TypeError) as e:
-        print(f"抓取基金 {code} 年度涨幅失败: {e}")
-    return result
-
-
 def compute_index_returns(data_obj):
-    """用页面内的全收益指数日序列，算出与天天基金同口径的收益。
+    """用页面内的全收益指数日序列，自算各年度与今年来的收益。
 
     年度收益 = 该年最后一个交易日点位 / 上一年最后一个交易日点位 - 1；
     今年来   = 最新点位 / 上一年最后一个交易日点位 - 1。
@@ -1157,28 +1096,6 @@ def compute_index_returns(data_obj):
             years_out.append({"year": y, "value": round((end / start - 1) * 100, 2)})
 
     return {"periods": periods, "years": years_out}
-
-
-def fetch_fund_inception(code):
-    """从天天基金净值序列取首个净值日（近似成立日）。
-
-    天天基金的“阶段涨幅”对存续不足的基金会给出不可靠数值（例如成立 1.5 年的基金
-    也会列出近3年、近5年涨幅），因此需要用真实存续长度来过滤可对比的阶段。
-    """
-    url = f"https://fund.eastmoney.com/pingzhongdata/{code}.js"
-    try:
-        response = requests.get(url, headers=FUND_F10_HEADERS, timeout=25)
-        response.encoding = "utf-8"
-        match = re.search(r"Data_ACWorthTrend\s*=\s*(\[.*?\]);", response.text, re.S)
-        if not match:
-            return None
-        series = json.loads(match.group(1))
-        if not series:
-            return None
-        return datetime.fromtimestamp(series[0][0] / 1000).strftime("%Y-%m-%d")
-    except (requests.RequestException, ValueError, TypeError) as e:
-        print(f"获取基金 {code} 成立日失败: {e}")
-        return None
 
 
 def fetch_fund_nav_history(code):
@@ -1227,9 +1144,9 @@ def _aligned_ytd(data_obj, nav_history):
     上一自然年最后一个交易日（若当日无数据则取其前最后一个交易日）。
     返回 {"fund": .., "index": .., "end_date": ..} 或 None。
 
-    这样做的原因：天天基金「阶段涨幅-今年来」按基金最新已披露净值日计算，
-    而基金净值披露常比指数点位晚一个交易日（尤其晚间 21 点前后运行 Action 时），
-    若直接拿它去减指数当日「今年来」，会凭空多出约 0.5~2pp 的假跟踪差。
+    这样做的原因：基金净值披露常比指数点位晚一个交易日（尤其晚间 21 点前后
+    运行 Action 时），若直接拿各自最新日的收益相减，会凭空多出约 0.5~2pp 的
+    假跟踪差；统一截止日后基金与指数在同一日期口径下比较。
     """
     if not nav_history:
         return None
@@ -1260,145 +1177,121 @@ def _aligned_ytd(data_obj, nav_history):
 
 
 def build_tracking_block(data_obj, etf_meta):
-    """组装「ETF 收益 vs 全收益指数收益」的阶段与年度对比数据。
+    """组装「ETF 收益 vs 全收益指数收益」的跟踪对比数据（全部自算）。
 
-    差值 = 基金收益 - 指数收益，通常为小幅负值，主要来自管理费、托管费与跟踪误差。
-    基金成立日永不改变、年度涨幅一年才变一次，都做缓存以省请求；
-    阶段涨幅是滚动区间、每日随净值变化，保持每次抓取。
+    收益一律由基金复权净值序列（含分红再投资）与全收益指数点位逐日复算，
+    不再读取任何现成的「阶段涨幅 / 年度涨幅 / 成立日」字段：
+      今年来   = 最新净值 / 上年末最后净值 - 1，与指数取同一截止日；
+      年度收益 = 该年末最后净值 / 上一年末最后净值 - 1；
+      成立以来 = 首末净值（当年新成立、无完整年度时补一条）。
+    差值 = 基金收益 - 指数收益，通常为小幅负值，来自管理费、托管费与跟踪误差。
     """
     code = etf_meta["code"]
     prev = data_obj.get("tracking") or {}
     # 缓存只在「同一只基金」之间有效：换 ETF（如 A500 由 563510 换成 560570）时，
-    # 旧基金的成立日会被当成新基金的，进而把「今年来」可比性、阶段涨幅剔除判断
-    # 全部算错（560570 成立于 2025-09-10，沿用 563510 的 2025-11-17 就会误判）。
+    # 旧基金的字段不能沿用
     if str(prev.get("fund_code") or "") != str(code):
         prev = {}
-    index_returns = compute_index_returns(data_obj)
-    fund_periods = fetch_fund_period_returns(code)
-    # 复权净值序列提前取好：既用于「今年来」同日对齐计算，也用于「成立以来」回退与前端逐日走势图
+
     nav_history = fetch_fund_nav_history(code)
+    if not nav_history:
+        return {}
+    nv_dates = nav_history.get("dates") or []
+    nv_vals = nav_history.get("values") or []
+    idx_dates = data_obj.get("dates") or []
+    if len(nv_dates) < 2 or len(idx_dates) < 2:
+        return {}
 
-    # 成立日永不变：已有则直接复用，省 1 次请求
-    inception = prev.get("inception") or fetch_fund_inception(code)
+    inception = nv_dates[0]
+    index_returns = compute_index_returns(data_obj)
 
-    # 年度涨幅一年才变一次：同一年内复用上次结果（缓存键 = 刷新年份）
-    cur_year = now_cn().year
-    if prev.get("years_year") == cur_year and prev.get("years"):
-        fund_years = {str(item["year"]): item["fund"] for item in prev["years"]
-                      if item.get("fund") is not None}
-    else:
-        fund_years = fetch_fund_year_returns(code)
+    def at_or_before(dates, vals, target):
+        i = bisect_left(dates, target)
+        if i < len(dates) and dates[i] == target:
+            return vals[i]
+        return vals[i - 1] if i > 0 else None
 
-    # 基金真实存续年数：用于剔除天天基金给出的、超出其历史的阶段涨幅
-    last_date_str = data_obj.get("dates")[-1] if data_obj.get("dates") else None
-    fund_age_years = None
-    if inception and last_date_str:
-        fund_age_years = (datetime.strptime(last_date_str, "%Y-%m-%d")
-                          - datetime.strptime(inception, "%Y-%m-%d")).days / 365.25
-
-    # 「今年来」的参考起点是上一年最后一个交易日：基金若在该起点之后才成立，
-    # 天天基金的「今年来」字段会回退成成立以来或占位值，与指数 YTD 不可比
-    # （例如当年新成立的 ETF 会返回成立以来的假值，产生数十个百分点的假跟踪差）。
-    ytd_ok = True
-    if inception and last_date_str:
-        ytd_ref = f"{int(last_date_str[:4]) - 1}-12-31"
-        ytd_ok = inception <= ytd_ref
-
-    # 「今年来」优先用同日对齐口径（基金复权净值 vs 全收益指数同截止日），
-    # 对齐失败再回退到天天基金阶段涨幅 vs 指数当日口径。
+    # 「今年来」：基金须在上一年最后一个交易日前已成立，才与指数可比
+    last_date_str = idx_dates[-1]
+    ytd_ref = f"{int(last_date_str[:4]) - 1}-12-31"
+    ytd_ok = inception <= ytd_ref
     aligned_ytd = _aligned_ytd(data_obj, nav_history) if ytd_ok else None
 
     periods = []
-    for label, need_years in TRACKING_PERIODS:
-        if label == "今年来" and not ytd_ok:
-            continue  # 基金在当年才成立，「今年来」不可比
-        if fund_age_years is not None and need_years and fund_age_years < need_years:
-            continue  # 存续不足，该阶段不可比
-        if label == "今年来" and aligned_ytd:
-            periods.append({
-                "period": label,
-                "fund": aligned_ytd["fund"],
-                "index": aligned_ytd["index"],
-                "diff": round(aligned_ytd["fund"] - aligned_ytd["index"], 2),
-            })
-            continue
-        fund_value = fund_periods.get(label)
-        index_value = index_returns["periods"].get(label)
-        if fund_value is None or index_value is None:
-            continue
+    if aligned_ytd:
         periods.append({
-            "period": label,
-            "fund": fund_value,
-            "index": index_value,
-            "diff": round(fund_value - index_value, 2),
+            "period": "今年来",
+            "fund": aligned_ytd["fund"],
+            "index": aligned_ytd["index"],
+            "diff": round(aligned_ytd["fund"] - aligned_ytd["index"], 2),
         })
 
-    # 年度对比只保留基金有完整披露的年份，避免出现整列无数据的空行
+    # 年度对比：只保留基金已完整存续的年度（成立日不晚于该年度上一年的年末）
     years = []
     for item in index_returns["years"]:
-        fund_value = fund_years.get(str(item["year"]))
-        if fund_value is None:
+        y = item["year"]
+        prev_year_end = f"{y - 1}-12-31"
+        if inception > prev_year_end:
             continue
+        f_start = at_or_before(nv_dates, nv_vals, prev_year_end)
+        f_end = at_or_before(nv_dates, nv_vals, f"{y}-12-31")
+        if not f_start or not f_end:
+            continue
+        fund_value = round((f_end / f_start - 1) * 100, 2)
         index_value = item["value"]
         years.append({
-            "year": item["year"],
+            "year": y,
             "fund": fund_value,
             "index": index_value,
             "diff": round(fund_value - index_value, 2),
         })
 
     # 当年新成立的基金既没有完整年度，也没有可比的「今年来」，
-    # 此时用「成立以来」补一条对比：基金取复权净值首末值，指数取成立日（或之后首个交易日）至最新。
-    if not periods and not years and inception and nav_history:
-        nv_dates = nav_history.get("dates") or []
-        nv_vals = nav_history.get("values") or []
-        d_hist = data_obj.get("dates") or []
+    # 此时用「成立以来」补一条对比：基金取复权净值首末值，指数取成立日（或之后首个交易日）至同一截止日。
+    if not periods and not years:
         v_hist = data_obj.get("values") or []
-        if len(nv_dates) >= 2 and d_hist and len(d_hist) == len(v_hist):
-            start_date = nv_dates[0]
-            idx_start = None
-            for dt, val in zip(d_hist, v_hist):
-                if dt >= start_date and val:
+        end_date = min(idx_dates[-1], nv_dates[-1])
+        idx_end = at_or_before(idx_dates, v_hist, end_date) if len(idx_dates) == len(v_hist) else None
+        nv_end = at_or_before(nv_dates, nv_vals, end_date)
+        idx_start = None
+        if len(idx_dates) == len(v_hist):
+            for dt, val in zip(idx_dates, v_hist):
+                if inception <= dt <= end_date and val:
                     idx_start = val
                     break
-            if idx_start and v_hist[-1]:
-                fund_ret = (nv_vals[-1] / nv_vals[0] - 1) * 100
-                idx_ret = (v_hist[-1] / idx_start - 1) * 100
-                periods.append({
-                    "period": "成立以来",
-                    "fund": round(fund_ret, 2),
-                    "index": round(idx_ret, 2),
-                    "diff": round(fund_ret - idx_ret, 2),
-                })
+        if idx_start and idx_end and nv_end:
+            fund_ret = (nv_end / nv_vals[0] - 1) * 100
+            idx_ret = (idx_end / idx_start - 1) * 100
+            periods.append({
+                "period": "成立以来",
+                "fund": round(fund_ret, 2),
+                "index": round(idx_ret, 2),
+                "diff": round(fund_ret - idx_ret, 2),
+            })
 
     if not periods and not years:
         return {}
 
-    skipped = [lbl for lbl, need in TRACKING_PERIODS
-               if need and fund_age_years is not None and fund_age_years < need]
-
+    cur_year = now_cn().year
     return {
         "fund_code": code,
         "fund_name": etf_meta.get("name", ""),
         "inception": inception,
-        "source": "天天基金",
-        "source_url": f"http://fundf10.eastmoney.com/jdzf_{code}.html",
+        "source": "净值自算",
         "periods": periods,
         "years": years,
         "nav": nav_history,
         "years_year": cur_year,
-        "skipped_periods": skipped,
+        "skipped_periods": [],
         "updated_at": now_cn().strftime("%Y-%m-%d %H:%M:%S"),
     }
 
 
-# 天天基金收益口径：阶段涨幅 + 年度涨幅（均为含分红再投资的复权收益，可与全收益指数直接比较）
+# 基金复权净值接口请求头（仅用于取每日复权净值原始序列，收益指标一律自算）
 FUND_F10_HEADERS = {
     "User-Agent": "Mozilla/5.0",
     "Referer": "https://fundf10.eastmoney.com/",
 }
-# 与天天基金“阶段涨幅”对齐的对比口径；数值为该阶段所需的存续年数
-TRACKING_PERIODS = [("今年来", 0)]
 
 
 def fetch_csi_index_perf(code, start_date, end_date):
@@ -3635,7 +3528,7 @@ def update_html(file_path):
                     if not block:
                         etf_missing.append(f"{name}({code})")
 
-                # 同步「ETF 收益 vs 全收益指数收益」的跟踪对比数据（来源：天天基金）
+                # 同步「ETF 收益 vs 全收益指数收益」的跟踪对比数据（复权净值自算）
                 prev_tr = prev_trs.get(code) or {}
                 try:
                     tr_src = dict(all_data[name])
