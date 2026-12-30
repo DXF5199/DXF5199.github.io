@@ -51,12 +51,6 @@ INDEX_CONFIG = [
     {"code": "932000CNY010", "name": "中证2000全收益", "source": "CSI", "free_only": True,
      "wind_code": "932000CNY010.CSI"},
     {"code": "868008.WI", "name": "万得微盘股指数", "source": "WIND"},
-    # 万得微盘股日频等权指数（8841431.WI）：与 868008 同选样（市值最小 400 只）但逐日
-    # 再平衡，2021-03-08 发布、基点 1000，Wind 提供 2010-01-04 起回溯点位。
-    # 同样是 Wind 独有、无免费源与可推算代理，故走 WINDIDX：只认 Wind、不推算不回退。
-    # 只在指数分析台与指数回测工具出现，红利估值仪表盘不展示（DASHBOARD_EXCLUDED_INDICES）。
-    {"code": "8841431.WI", "name": "万得微盘股日频等权指数", "source": "WINDIDX",
-     "first_date": "2010-01-04"},
     # 标普中国A股大盘红利低波50指数（总收益）：官网有 Akamai 防护无法程序化抓取，
     # 点位只认 Wind 官方日频（SPCLLHCT.SPI）。早先版本的「515450 净值推算 + ypingcn
     # 周频校正」已移除：取不到就保留上一交易日收盘，等下次运行补齐。
@@ -220,7 +214,6 @@ WIND_CODES = {
     # Wind 对全收益代码只给 PB、PE 返回空，补历史时会丢一半数据。
     "中证2000全收益": "932000.CSI",
     "万得微盘股指数": "868008.WI",
-    "万得微盘股日频等权指数": "8841431.WI",
     "标普红利低波50全收益": "SPCLLHCT.SPI",
     "纳斯达克100指数": "NDX.GI",
     "沪深300全收益": "H00300.CSI",
@@ -255,8 +248,6 @@ PRICE_INDEX_WIND_CODES = {
 # 价格指数序列嵌入前端时的字段名（与全收益的 dates 对齐，缺失日为 null）
 PRICE_FIELD = "price_values"
 
-# WINDIDX 指数的默认历史起点（未单独指定 first_date 时使用）。
-WINDIDX_FIRST_DATE = "2015-01-01"
 # 走免费数据源的指数（INDEX_CONFIG 里标了 free_only 的）：点位、估值、成分股、行业
 # 全部用中证官网免费接口，一律不调用 Wind，省积分。
 FREE_ONLY_INDICES = {item["name"] for item in INDEX_CONFIG if item.get("free_only")}
@@ -3323,10 +3314,8 @@ def update_html(file_path):
         wind_point_code = item.get("wind_code")
         try:
             if wind_point_code:
-                # 首跑（本地还没有该指数序列）时的起点：中证/国证指数从 2015-01-01 起
-                # 全量；Wind 独有指数按各自 first_date / WINDIDX_FIRST_DATE。
-                first_date = item.get("first_date") or (
-                    "2015-01-01" if source in ("CSI", "CNI") else WINDIDX_FIRST_DATE)
+                # 首跑（本地还没有该指数序列）时的起点：中证/国证指数从 2015-01-01 起全量。
+                first_date = item.get("first_date") or "2015-01-01"
                 begin = ((datetime.strptime(last_saved_date, "%Y-%m-%d")
                           - timedelta(days=10)).strftime("%Y-%m-%d")
                          if last_saved_date else first_date)
@@ -3376,18 +3365,6 @@ def update_html(file_path):
             elif source == "US":
                 # 美股指数（如纳斯达克100）：腾讯行情日 K（免费，隔夜就有收盘）
                 recent_data = fetch_us_history(code, last_saved_date)
-            elif source == "WINDIDX":
-                # Wind 官方指数日线直取（如万得微盘股日频等权 8841431.WI）：只认 Wind，
-                # 没有免费源也没有可推算的代理标的，取不到就保留旧数据等下次运行。
-                # 回看 10 天而不是从末点开始：Wind 的收盘值偶有盘中未定稿、次日修正，
-                # 这段重叠窗口会把最近几天重新覆盖一遍，避免把坏值永久留在文件里。
-                first_date = item.get("first_date") or WINDIDX_FIRST_DATE
-                begin = ((datetime.strptime(last_saved_date, "%Y-%m-%d")
-                          - timedelta(days=10)).strftime("%Y-%m-%d")
-                         if last_saved_date else first_date)
-                data = wind_index_kline(code, begin, now_cn().strftime("%Y-%m-%d"))
-                recent_data = {d: round(float(v), 2) for d, v in data.items()
-                               if not last_saved_date or d >= last_saved_date}
             elif source == "WIND":  # 万得微盘股指数，只认 Wind 官方日频
                 # 早先版本在 Wind 不可用时用同花顺 / 东财「微盘股」板块指数倒推点位
                 # （以官方最后一天为固定锚点外推），误差随交易日累积，已按要求移除：
