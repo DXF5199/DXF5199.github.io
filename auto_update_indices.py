@@ -2037,6 +2037,25 @@ def _apply_micro_daily(data_obj, trade_date):
         changed = True
     print(f"微盘估值已写入 {trade_date}：PB {snap['pb']}（分位 {pct}%），"
           f"市值中位 {snap['mcap']} 亿元（均值 {snap.get('mcap_avg')} 亿元），来源 {source}")
+
+    # point 字段只是「主指数当日点位」的拷贝，长期靠估值写入时顺带存一份；
+    # 但 Wind 收盘点位偶有盘中未定稿、次日修正：主序列 values 会回看重覆盖，
+    # 而这些顺带存的 point 只在估值 value 变化时才更新，导致修正后的点位同步不上，
+    # 曾使 2026-12-08 单日超额出现 ±5pp 的假柱。这里在函数末尾统一按主序列
+    # 强制对齐三个日频序列的 point，彻底消除残留。
+    idx_map = {d: v for d, v in zip(data_obj.get("dates") or [], data_obj.get("values") or [])}
+    for _skey in ("pb_daily", "mcap_daily", "mcap_avg_daily"):
+        _s = data_obj.get(_skey)
+        if not _s or not _s.get("dates") or not _s.get("point"):
+            continue
+        _pts = _s["point"]
+        if len(_pts) != len(_s["dates"]):
+            continue
+        for _i, _d in enumerate(_s["dates"]):
+            _v = idx_map.get(_d)
+            if _v is not None and _pts[_i] != _v:
+                _pts[_i] = _v
+                changed = True
     return changed
 
 
